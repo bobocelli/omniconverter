@@ -1,29 +1,29 @@
 # Changelog
 
-Tutte le modifiche rilevanti a **OmniConverter** sono documentate in questo file.
+All notable changes to **OmniConverter** are documented in this file.
 
 ---
 
 ## [0.2.0] - 2026-12-20
 
-### Aggiunto
-- **Installazione guidata motori esterni (`engines.rs`):** gestione centralizzata per FFmpeg, Pandoc, ImageMagick, LibreOffice e 7-Zip con download portabile automatico, installazione tramite `winget` / `brew`, configurazione percorso personalizzato e cancellazione reale dei download in corso.
-- **Cronologia conversioni persistente (`history.rs`):** nuova vista dedicata (tab **Coda** / **Cronologia**, scorciatoia `Ctrl+H`) con persistenza su disco in Rust, statistiche sullo spazio risparmiato, filtri di ricerca/stato e ri-accodamento rapido dei file.
-- **Incolla dagli appunti (`Ctrl+V`) e Watch Folder (`watcher.rs`):** aggiunta istantanea di immagini/screenshot dalla clipboard e monitoraggio automatico di cartelle locali con debounce e protezione anti-loop.
-- **Anteprima Prima/Dopo immagini & Trim multimediale:** confronto visivo in memoria tra immagine originale e convertita (con stima dimensione output), ritaglio video/audio con selettore `mm:ss` a doppia maniglia, generazione miniature e rilevamento durata video.
-- **Opzioni avanzate per singolo file:** supporto a `optionsOverride` con selettore rapido *Globali* / *Solo file* nel pannello Opzioni avanzate.
-- **Preset personalizzati dell'utente:** editor modale `<dialog>` per creare, modificare ed eliminare preset custom salvati in `localStorage` e accessibili dalla sidebar.
-- **Conversione parallela e cancellazione reale:** worker pool configurabile (`Auto / 1 / 2 / 4 / 6`) e terminazione immediata dei processi figli attivi (`Child::kill()`).
-- **Miglioramenti UX coda e produttività:** filtri di stato, conversione/riprova singolo file e riprova falliti, apertura rapida file/cartella, duplica riga, calcolo spazio risparmiato, importazione ricorsiva di cartelle, avvisi mirati per motori mancanti e scorciatoie da tastiera complete.
-- **Auto-updater Tauri v2:** controllo e installazione aggiornamenti da GitHub Releases direttamente dalla sidebar dell'app.
-- **Nuovo branding e installer Windows NSIS personalizzato:** nuova icona app bicolore Fluent Blue & Teal su grafite scuro (rigenerata in `.ico`, `.icns`, PNG e allineata nel logo sidebar), grafica setup NSIS personalizzata (`sidebar.bmp` 164×314, `header.bmp` 150×57, icona setup dedicata) e localizzazione italiana dell'installer (`Italian`, `English`).
+### Added
+- **Guided External Engine Installer (`engines.rs`):** centralized manager for FFmpeg, Pandoc, ImageMagick, LibreOffice, and 7-Zip featuring automatic portable downloads, `winget` / `brew` installation, custom executable paths, and real download cancellation.
+- **Persistent Conversion History (`history.rs`):** dedicated **History** view (`Queue` / `History` tabs, `Ctrl+H` shortcut) backed by disk persistence in Rust, with saved-space stats, search/status filters, and one-click re-queuing.
+- **Clipboard Image Paste (`Ctrl+V`) & Watch Folders (`watcher.rs`):** instant paste of screenshots/images from the clipboard and automated local folder monitoring with debounce and anti-loop protection.
+- **Before/After Image Preview & Media Trim:** in-memory visual comparison between original and converted images (with estimated output size), dual-handle `mm:ss` video/audio trimming, video thumbnail generation, and automatic duration detection.
+- **Per-File Advanced Option Overrides:** `optionsOverride` support with a quick *Global* / *File Only* scope switch inside the Advanced Options panel.
+- **Custom User Presets:** `<dialog>` modal editor to create, edit, and delete custom presets persisted in `localStorage` and accessible from the sidebar.
+- **Parallel Conversions & Real Process Cancellation:** configurable worker pool (`Auto / 1 / 2 / 4 / 6` concurrent jobs) with immediate child process termination (`Child::kill()`).
+- **Queue UX & Productivity Improvements:** status filters, single-file conversion and retry, retry failed jobs, duplicate row, quick open file/folder, recursive folder import, saved-space summary, targeted missing-engine hints, and full keyboard shortcuts.
+- **Tauri v2 Auto-Updater:** check for and install updates from GitHub Releases directly inside the sidebar.
+- **Refreshed App Icon & Custom Windows NSIS Installer:** new dual-tone Fluent Blue & Teal app icon on dark graphite (regenerated in `.ico`, `.icns`, PNG, and matched in the sidebar logo), custom NSIS setup graphics (`sidebar.bmp` 164×314, `header.bmp` 150×57, custom installer icon), and localized installer (`Italian`, `English`).
 
-### Modificato
-- Riscrittura completa di `README.md` con link diretto al download, panoramica funzionalità, tabella formati/motori, scorciatoie da tastiera e guida build/dev.
-- Persistenza automatica delle preferenze utente in `localStorage`.
+### Changed
+- Rewrote `README.md` with direct download links, feature overview, supported formats/engines table, keyboard shortcuts, and build instructions.
+- Persisted user theme and app preferences automatically in `localStorage`.
 
 ---
 
-## [0.1.0] - Prima release
+## [0.1.0] - Initial Release
 
-- Prima versione desktop di OmniConverter (Tauri v2 + Rust + TypeScript) con conversione locale di immagini, video, audio, documenti, dati strutturati e archivi, tema Light & Dark e workflow GitHub Actions per Windows e macOS.
+- First desktop release of OmniConverter (Tauri v2 + Rust + TypeScript) with local conversion for images, video, audio, documents, structured data, and archives, Light & Dark themes, and GitHub Actions release workflow for Windows and macOS.

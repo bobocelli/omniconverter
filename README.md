@@ -1,104 +1,104 @@
 # OmniConverter
 
-**Convertitore universale di file 100% locale e offline** costruito con **Tauri v2**, **Rust** e **TypeScript**.  
-Converti immagini, video, audio, documenti, dati strutturati e archivi direttamente sul tuo PC, senza caricare file nel cloud e senza limiti di dimensione.
+**A 100% local, offline universal file converter** built with **Tauri v2**, **Rust**, and **TypeScript**.  
+Convert images, video, audio, documents, structured data, and archives directly on your machine—no cloud uploads, no file size limits, and full privacy.
 
-[![Scarica l'ultima release](https://img.shields.io/github/v/release/bobocelli/omniconverter?label=Scarica%20ultima%20release&style=for-the-badge&color=0067c0)](https://github.com/bobocelli/omniconverter/releases/latest)
+[![Download Latest Release](https://img.shields.io/github/v/release/bobocelli/omniconverter?label=Download%20Latest%20Release&style=for-the-badge&color=0067c0)](https://github.com/bobocelli/omniconverter/releases/latest)
 
 ---
 
 ## Download
 
-Scarica l'installatore per il tuo sistema operativo dalla pagina delle release:
+Download the installer for your operating system from the Releases page:
 
-👉 **[Scarica OmniConverter (ultima versione)](https://github.com/bobocelli/omniconverter/releases/latest)**
+👉 **[Download OmniConverter (Latest Release)](https://github.com/bobocelli/omniconverter/releases/latest)**
 
-- **Windows:** `OmniConverter_*_x64-setup.exe` (installer NSIS in italiano, consigliato) oppure `.msi`
+- **Windows:** `OmniConverter_*_x64-setup.exe` (custom NSIS installer, recommended) or `.msi`
 - **macOS (Apple Silicon & Intel):** `OmniConverter_*_universal.dmg`
 
-OmniConverter include l'**auto-updater integrato**: una volta installato, potrai verificare e installare gli aggiornamenti direttamente dalla sidebar dell'app.
+OmniConverter includes a built-in **auto-updater**: once installed, you can check for and install new updates directly from the app sidebar.
 
 ---
 
-## Funzionalità principali
+## Key Features
 
-- **100% locale e privacy-first:** tutte le conversioni vengono eseguite in locale tramite motore Rust nativo e strumenti open-source dedicati.
-- **Conversione parallela e cancellazione reale:** worker pool configurabile (`Auto / 1 / 2 / 4 / 6` processi simultanei) con interruzione immediata dei processi figli (`Child::kill()`).
-- **Coda intelligente:** filtri per stato, ricerca rapida del formato di destinazione, conversione singola o batch, riprova singolo/falliti, duplica riga, apertura rapida file/cartella, importazione ricorsiva di cartelle e calcolo dello spazio risparmiato.
-- **Opzioni avanzate globali e per singolo file:** personalizza qualità, ridimensionamento, rimozione metadati, bitrate audio, preset video, dimensione target in MB e molto altro a livello globale o come override per un singolo file.
-- **Preset rapidi e preset personalizzati:** salva le tue combinazioni preferite di formato e parametri tramite editor modale e richiamale con un clic dalla sidebar.
-- **Anteprima Prima/Dopo & Trim multimediale:** confronta in memoria l'immagine originale e quella compressa (con stima del peso) prima di convertire; ritaglia video e audio con selettore `mm:ss` a doppia maniglia, anteprima miniature e durata rilevata automaticamente.
-- **Incolla dagli appunti (`Ctrl+V`) & Watch Folder:** incolla direttamente screenshot/immagini nella coda oppure monitora una o più cartelle locali per convertire automaticamente i nuovi file con debounce e protezione anti-loop.
-- **Cronologia persistente (`Ctrl+H`):** consulta tutte le conversioni eseguite, filtra per stato/ricerca, visualizza le statistiche di spazio risparmiato e ri-accoda con un clic.
-- **Installazione guidata motori esterni:** rileva automaticamente gli strumenti installati e consente il download portabile integrato, l'installazione con `winget` / `brew` o la selezione di un eseguibile personalizzato.
-- **Interfaccia curata Light & Dark:** tema chiaro (Liquid Glass / Fluent 2) e tema scuro (One Dark Graphite) con persistenza delle preferenze.
+- **100% Local & Privacy-First:** all conversions run locally using native Rust crates and open-source CLI engines.
+- **Parallel Conversions & Real Process Cancellation:** configurable worker pool (`Auto / 1 / 2 / 4 / 6` concurrent jobs) with immediate child process termination (`Child::kill()`).
+- **Smart Conversion Queue:** status filters, fast target-format picker, single-file or batch conversion, retry single/failed jobs, duplicate row, quick open file/folder, recursive folder import, and saved-space calculation.
+- **Global & Per-File Advanced Options:** customize quality, resizing, metadata stripping, audio bitrate, video presets, target file size (MB), and more either globally or as a per-file override.
+- **Quick Presets & Custom User Presets:** save your favorite format and option combinations via the built-in modal editor and trigger them in one click from the sidebar.
+- **Before/After Image Preview & Media Trim:** compare original vs. converted images in memory (with estimated output size) before running; trim video/audio with dual-handle `mm:ss` controls, video thumbnails, and automatic duration detection.
+- **Clipboard Paste (`Ctrl+V`) & Watch Folders:** paste screenshots/images straight into the queue, or monitor local folders for automatic conversion with debounce and anti-loop protection.
+- **Persistent Conversion History (`Ctrl+H`):** browse past conversions stored on disk, view total saved space, filter/search entries, and re-queue files in one click.
+- **Guided External Engine Installer:** automatically detects installed tools and supports built-in portable downloads, one-click `winget` / `brew` installation, or custom binary paths.
+- **Polished Light & Dark UI:** Liquid Glass / Fluent 2 light theme and One Dark Graphite dark theme with persistent preferences.
 
 ---
 
-## Formati e motori supportati
+## Supported Formats & Engines
 
-| Categoria | Formati supportati | Motore utilizzato |
+| Category | Supported Formats | Engine |
 | :--- | :--- | :--- |
-| **Immagini** | `WEBP`, `JPG`, `PNG`, `AVIF`, `ICO`, `BMP`, `TIFF`, `GIF` *(e formati RAW/HEIC con ImageMagick)* | Rust nativo *(built-in)* · FFmpeg / ImageMagick |
+| **Images** | `WEBP`, `JPG`, `PNG`, `AVIF`, `ICO`, `BMP`, `TIFF`, `GIF` *(plus RAW/HEIC via ImageMagick)* | Native Rust *(built-in)* · FFmpeg / ImageMagick |
 | **Video** | `MP4`, `WEBM`, `MKV`, `MOV`, `AVI`, `GIF` | FFmpeg |
 | **Audio** | `MP3`, `WAV`, `FLAC`, `M4A`, `OGG`, `OPUS` | FFmpeg |
-| **Documenti** | `PDF`, `DOCX`, `MD`, `HTML`, `TXT`, `EPUB` | Pandoc · LibreOffice (`soffice`) · Rust nativo (MD→HTML) |
-| **Dati strutturati** | `JSON`, `YAML`, `TOML`, `CSV`, `XML`, `XLSX` | Rust nativo *(built-in)* |
-| **Archivi** | `ZIP`, `TAR`, `TAR.GZ`, `7Z` | Rust nativo *(built-in)* · 7-Zip (`7z`) |
+| **Documents** | `PDF`, `DOCX`, `MD`, `HTML`, `TXT`, `EPUB` | Pandoc · LibreOffice (`soffice`) · Native Rust (MD→HTML) |
+| **Structured Data** | `JSON`, `YAML`, `TOML`, `CSV`, `XML`, `XLSX` | Native Rust *(built-in)* |
+| **Archives** | `ZIP`, `TAR`, `TAR.GZ`, `7Z` | Native Rust *(built-in)* · 7-Zip (`7z`) |
 
-### Gestione motori esterni
-I motori nativi Rust funzionano subito senza alcuna dipendenza esterna.  
-Per i formati che richiedono **FFmpeg**, **Pandoc**, **ImageMagick**, **LibreOffice** o **7-Zip**, apri il pannello **Motori** direttamente in OmniConverter:
-- **Download portabile automatico** (FFmpeg su Windows x64, Pandoc) gestito nella cartella locale dell'app senza toccare il `PATH` di sistema.
-- **Installazione rapida** via `winget` (Windows) o `brew` (macOS).
-- **Percorso personalizzato** per puntare a un eseguibile già presente sul computer.
+### External Engine Management
+Built-in Rust engines work out of the box with zero external dependencies.  
+For formats powered by **FFmpeg**, **Pandoc**, **ImageMagick**, **LibreOffice**, or **7-Zip**, open the **Engines** panel inside OmniConverter:
+- **Automatic Portable Download** (FFmpeg on Windows x64, Pandoc) managed inside the app's local data folder without modifying your system `PATH`.
+- **Package Manager Install** via `winget` (Windows) or `brew` (macOS).
+- **Custom Path** to point directly to an existing binary on your machine.
 
 ---
 
-## Scorciatoie da tastiera
+## Keyboard Shortcuts
 
-| Scorciatoia | Azione |
+| Shortcut | Action |
 | :--- | :--- |
-| `Ctrl` + `O` *(⌘O)* | Aggiungi file alla coda |
-| `Ctrl` + `V` *(⌘V)* | Incolla immagine dagli appunti nella coda |
-| `Ctrl` + `Enter` *(⌘↵)* | Avvia la conversione della coda |
-| `Ctrl` + `,` *(⌘,)* | Apri / chiudi il pannello **Opzioni avanzate** |
-| `Ctrl` + `H` *(⌘H)* | Passa tra la scheda **Coda** e **Cronologia** |
-| `Delete` / `Backspace` | Rimuovi il file selezionato dalla coda |
-| `Ctrl` + `Shift` + `Backspace` | Svuota l'intera coda |
-| `Esc` | Chiudi popover, pannello Motori o Opzioni avanzate |
+| `Ctrl` + `O` *(⌘O)* | Add files to the queue |
+| `Ctrl` + `V` *(⌘V)* | Paste image from clipboard into the queue |
+| `Ctrl` + `Enter` *(⌘↵)* | Start converting the queue |
+| `Ctrl` + `,` *(⌘,)* | Toggle **Advanced Options** panel |
+| `Ctrl` + `H` *(⌘H)* | Switch between **Queue** and **History** tabs |
+| `Delete` / `Backspace` | Remove the selected file from the queue |
+| `Ctrl` + `Shift` + `Backspace` | Clear the entire queue |
+| `Esc` | Close format picker, Engines panel, or Advanced Options |
 
 ---
 
-## Sviluppo e Build locale
+## Development & Local Build
 
-### Prerequisiti
-- [Node.js](https://nodejs.org/) 22+ e [pnpm](https://pnpm.io/) 10+
-- [Rust](https://rustup.rs/) (toolchain stabile)
-- Dipendenze di sistema di [Tauri v2](https://v2.tauri.app/start/prerequisites/)
+### Prerequisites
+- [Node.js](https://nodejs.org/) 22+ and [pnpm](https://pnpm.io/) 10+
+- [Rust](https://rustup.rs/) (stable toolchain)
+- [Tauri v2 system prerequisites](https://v2.tauri.app/start/prerequisites/)
 
-### Comandi principali
+### Commands
 
 ```bash
-# Installa le dipendenze frontend
+# Install frontend dependencies
 pnpm install
 
-# Avvia in modalità sviluppo (Vite + Tauri)
+# Run in development mode (Vite + Tauri)
 pnpm tauri dev
 
-# Verifica build frontend TypeScript + Vite
+# Type-check and build the frontend
 pnpm build
 
-# Verifica e test del backend Rust
+# Check and test the Rust backend
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# Genera i bundle di produzione (.exe / .msi / .dmg)
+# Build production installers (.exe / .msi / .dmg)
 pnpm tauri build
 ```
 
 ---
 
-## Cronologia delle versioni
+## Changelog
 
-Consulta [CHANGELOG.md](CHANGELOG.md) per l'elenco dettagliato delle novità di ogni versione.
+See [CHANGELOG.md](CHANGELOG.md) for a detailed history of changes in each release.
