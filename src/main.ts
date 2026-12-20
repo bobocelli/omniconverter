@@ -52,6 +52,54 @@ interface AppState {
 }
 
 const THEME_STORAGE_KEY = "omniconverter.theme";
+const PREFS_STORAGE_KEY = "omniconverter.prefs.v1";
+
+interface SavedPrefs {
+  viewMode: "list" | "tiles";
+  advancedOpen: boolean;
+  options: AdvancedOptions;
+}
+
+function loadSavedPrefs(): SavedPrefs {
+  const fallback: SavedPrefs = {
+    viewMode: "list",
+    advancedOpen: false,
+    options: { ...DEFAULT_ADVANCED_OPTIONS },
+  };
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<SavedPrefs>;
+    const viewMode: "list" | "tiles" = parsed.viewMode === "tiles" ? "tiles" : "list";
+    const advancedOpen = Boolean(parsed.advancedOpen);
+    const mergedOptions: AdvancedOptions = {
+      ...DEFAULT_ADVANCED_OPTIONS,
+      ...(parsed.options && typeof parsed.options === "object" ? parsed.options : {}),
+    };
+    return { viewMode, advancedOpen, options: mergedOptions };
+  } catch {
+    return fallback;
+  }
+}
+
+let lastSavedPrefsJson = "";
+
+function persistPrefsIfChanged(): void {
+  try {
+    const payload: SavedPrefs = {
+      viewMode: state.viewMode,
+      advancedOpen: state.advancedOpen,
+      options: state.options,
+    };
+    const serialized = JSON.stringify(payload);
+    if (serialized !== lastSavedPrefsJson) {
+      localStorage.setItem(PREFS_STORAGE_KEY, serialized);
+      lastSavedPrefsJson = serialized;
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function loadInitialTheme(): ThemeMode {
   const attr = document.documentElement.getAttribute("data-theme");
@@ -65,15 +113,17 @@ function loadInitialTheme(): ThemeMode {
   return "light";
 }
 
+const initialPrefs = loadSavedPrefs();
+
 const state: AppState = {
   theme: loadInitialTheme(),
-  viewMode: "list",
+  viewMode: initialPrefs.viewMode,
   queue: [],
   selectedItemId: null,
   activePresetId: null,
-  advancedOpen: false,
+  advancedOpen: initialPrefs.advancedOpen,
   advancedTab: "image",
-  options: { ...DEFAULT_ADVANCED_OPTIONS },
+  options: initialPrefs.options,
   capabilities: null,
   enginesOpen: false,
   picker: null,
@@ -1428,6 +1478,7 @@ function renderFormatPickerListItems(): string {
 }
 
 function renderApp(): void {
+  persistPrefsIfChanged();
   const root = document.getElementById("app");
   if (!root) return;
 
@@ -1465,6 +1516,7 @@ function renderApp(): void {
 }
 
 function updateLivePipelinePreview(): void {
+  persistPrefsIfChanged();
   const el = document.getElementById("pipeline-preview-live");
   const focusItem = getSelectedOrFirstItem();
   if (el && focusItem) {
