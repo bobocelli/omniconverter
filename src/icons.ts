@@ -1,10 +1,19 @@
 import type { FileCategory } from "./types";
 
 export const ICONS = {
-  logo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/>
-    <path d="m22 12.5-8.97 4.08a2 2 0 0 1-1.66 0L2 12.5"/>
-    <path d="m22 17.5-8.97 4.08a2 2 0 0 1-1.66 0L2 17.5"/>
+  logo: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="omni-arc-blue" x1="3" y1="3" x2="17" y2="17" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#58aef5"/>
+        <stop offset="100%" stop-color="#0078d4"/>
+      </linearGradient>
+      <linearGradient id="omni-arc-teal" x1="19" y1="7" x2="7" y2="21" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#2dd4bf"/>
+        <stop offset="100%" stop-color="#0d9488"/>
+      </linearGradient>
+    </defs>
+    <path d="M16.95 5.45A8.2 8.2 0 0 0 5.5 16.65l1.35-2.05 1.8-.35A4.6 4.6 0 0 1 14.3 8.1l.45 1.4 2.2-4.05Z" fill="url(#omni-arc-blue)"/>
+    <path d="M7.05 18.55A8.2 8.2 0 0 0 18.5 7.35l-1.35 2.05-1.8.35a4.6 4.6 0 0 1-5.65 6.15l-.45-1.4-2.2 4.05Z" fill="url(#omni-arc-teal)"/>
   </svg>`,
   upload: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`,
   folderPlus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`,

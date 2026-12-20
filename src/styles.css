@@ -319,19 +319,21 @@ svg {
 .brand-tile {
   width: 34px;
   height: 34px;
-  border-radius: 11px;
-  background: var(--fluent);
-  color: var(--fluent-ink);
+  border-radius: 10px;
+  background: linear-gradient(145deg, #242a35 0%, #151921 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #ffffff;
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 3px 10px rgba(0, 103, 192, 0.28);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.28),
+    0 1px 0 rgba(255, 255, 255, 0.1) inset;
   flex-shrink: 0;
 }
 
 .brand-tile svg {
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
 }
 
 .brand-title {
