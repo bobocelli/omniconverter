@@ -1,10 +1,23 @@
 pub mod data;
 pub mod images;
+pub mod media;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+fn default_video_preset() -> String {
+    "balanced".to_string()
+}
+
+fn default_video_resolution() -> String {
+    "original".to_string()
+}
+
+fn default_audio_bitrate() -> String {
+    "192k".to_string()
+}
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -17,9 +30,18 @@ pub struct ConvertOptions {
     pub image_resize_mode: String,
     pub image_max_width: u32,
     pub image_scale_percent: u32,
-    #[allow(dead_code)]
     pub strip_metadata: bool,
     pub jpg_background: String,
+    #[serde(default = "default_video_preset")]
+    pub video_preset: String,
+    #[serde(default = "default_video_resolution")]
+    pub video_resolution: String,
+    #[serde(default)]
+    pub video_target_mb: Option<f64>,
+    #[serde(default)]
+    pub stream_copy: bool,
+    #[serde(default = "default_audio_bitrate")]
+    pub audio_bitrate: String,
     pub data_pretty_print: bool,
     pub csv_delimiter: String,
 }
@@ -27,6 +49,8 @@ pub struct ConvertOptions {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ConvertRequest {
+    #[serde(default)]
+    pub item_id: Option<String>,
     pub input_path: String,
     pub source_format: String,
     pub target_format: String,
@@ -91,7 +115,6 @@ pub fn resolve_output_path(
             "skip" => return Ok((candidate, true)),
             "overwrite" => return Ok((candidate, false)),
             _ => {
-                // Find a non-colliding numbered path
                 let suffix = if options.filename_suffix.is_empty() {
                     "_converted"
                 } else {
@@ -111,7 +134,13 @@ pub fn resolve_output_path(
     Ok((candidate, false))
 }
 
-pub fn execute_conversion(req: &ConvertRequest) -> Result<ConvertResult, String> {
+pub fn execute_conversion_with_progress<F>(
+    req: &ConvertRequest,
+    mut on_progress: F,
+) -> Result<ConvertResult, String>
+where
+    F: FnMut(u8),
+{
     let start = Instant::now();
     let input_path = Path::new(&req.input_path);
     if !input_path.exists() {
@@ -124,6 +153,7 @@ pub fn execute_conversion(req: &ConvertRequest) -> Result<ConvertResult, String>
 
     let (output_path, should_skip) = resolve_output_path(input_path, &dst, &req.options)?;
     if should_skip {
+        on_progress(100);
         let existing_bytes = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
         return Ok(ConvertResult {
             output_path: output_path.to_string_lossy().to_string(),
@@ -136,14 +166,21 @@ pub fn execute_conversion(req: &ConvertRequest) -> Result<ConvertResult, String>
     }
 
     let engine_used = if images::supports_pair(&src, &dst) {
+        on_progress(25);
         images::convert_image(input_path, &output_path, &dst, &req.options)?;
+        on_progress(100);
         "Core Rust (Image)"
     } else if data::supports_pair(&src, &dst) {
+        on_progress(25);
         data::convert_data(input_path, &output_path, &src, &dst, &req.options)?;
+        on_progress(100);
         "Core Rust (Data)"
+    } else if media::supports_pair(&src, &dst) {
+        media::convert_media(input_path, &output_path, &src, &dst, &req.options, on_progress)?;
+        "FFmpeg"
     } else {
         return Err(format!(
-            "Conversione {} → {} non ancora collegata in Step 3 (Video/Audio/HEIC arrivano nello Step 4 con FFmpeg, PDF/Office nello Step 5).",
+            "Conversione {} → {} non ancora collegata (PDF, Documenti Office e Archivi arrivano nello Step 5).",
             src.to_uppercase(),
             dst.to_uppercase()
         ));
@@ -159,4 +196,292 @@ pub fn execute_conversion(req: &ConvertRequest) -> Result<ConvertResult, String>
         skipped: false,
         engine_used: engine_used.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+    use std::process::Command;
+
+    fn base_options(out_dir: &Path) -> ConvertOptions {
+        ConvertOptions {
+            output_mode: "custom".into(),
+            custom_output_dir: out_dir.to_string_lossy().to_string(),
+            overwrite_policy: "overwrite".into(),
+            filename_suffix: "_converted".into(),
+            image_quality: 82,
+            image_resize_mode: "original".into(),
+            image_max_width: 150,
+            image_scale_percent: 50,
+            strip_metadata: true,
+            jpg_background: "#ffffff".into(),
+            video_preset: "fast".into(),
+            video_resolution: "original".into(),
+            video_target_mb: None,
+            stream_copy: false,
+            audio_bitrate: "128k".into(),
+            data_pretty_print: true,
+            csv_delimiter: ";".into(),
+        }
+    }
+
+    #[test]
+    fn test_image_conversions_end_to_end() {
+        let dir = std::env::temp_dir().join("omniconverter_test_images");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create a real 320x200 RGBA PNG with semi-transparent pixels
+        let mut img = RgbaImage::new(320, 200);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = Rgba([(x % 255) as u8, (y % 255) as u8, 180, if x < 160 { 255 } else { 128 }]);
+        }
+        let png_path = dir.join("sample.png");
+        img.save(&png_path).unwrap();
+
+        // 1. PNG -> JPG with maxWidth 150
+        let mut opts = base_options(&dir);
+        opts.image_resize_mode = "maxWidth".into();
+        let res_jpg = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: Some("img1".into()),
+                input_path: png_path.to_string_lossy().to_string(),
+                source_format: "png".into(),
+                target_format: "jpg".into(),
+                category: "image".into(),
+                options: opts,
+            },
+            |_| {},
+        )
+        .expect("PNG -> JPG failed");
+        assert!(res_jpg.output_bytes > 0);
+        let decoded_jpg = image::open(&res_jpg.output_path).expect("Invalid JPG output");
+        assert_eq!(decoded_jpg.width(), 150);
+
+        // 2. PNG -> WebP, ICO (auto <=256), BMP, TIFF, GIF
+        for fmt in ["webp", "ico", "bmp", "tiff", "gif"] {
+            let res = execute_conversion_with_progress(
+                &ConvertRequest {
+                    item_id: None,
+                    input_path: png_path.to_string_lossy().to_string(),
+                    source_format: "png".into(),
+                    target_format: fmt.into(),
+                    category: "image".into(),
+                    options: base_options(&dir),
+                },
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("PNG -> {} failed: {}", fmt, e));
+            assert!(res.output_bytes > 0);
+            let decoded = image::open(&res.output_path)
+                .unwrap_or_else(|e| panic!("Invalid {} output: {}", fmt, e));
+            if fmt == "ico" {
+                assert!(decoded.width() <= 256 && decoded.height() <= 256);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_data_conversions_roundtrip() {
+        let dir = std::env::temp_dir().join("omniconverter_test_data");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let json_path = dir.join("sample.json");
+        fs::write(
+            &json_path,
+            r#"[{"name":"Alice","age":30,"active":true},{"name":"Bob","age":25,"active":false}]"#,
+        )
+        .unwrap();
+
+        // JSON -> YAML -> TOML -> JSON
+        let yaml_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: json_path.to_string_lossy().to_string(),
+                source_format: "json".into(),
+                target_format: "yaml".into(),
+                category: "data".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("JSON -> YAML failed");
+        assert!(yaml_res.output_bytes > 0);
+
+        let toml_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: yaml_res.output_path.clone(),
+                source_format: "yaml".into(),
+                target_format: "toml".into(),
+                category: "data".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("YAML -> TOML failed");
+        assert!(toml_res.output_bytes > 0);
+
+        // JSON -> CSV (with ';' delimiter) -> XML -> JSON
+        let csv_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: json_path.to_string_lossy().to_string(),
+                source_format: "json".into(),
+                target_format: "csv".into(),
+                category: "data".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("JSON -> CSV failed");
+        let csv_text = fs::read_to_string(&csv_res.output_path).unwrap();
+        assert!(csv_text.contains("Alice") && csv_text.contains(';'));
+
+        let xml_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: csv_res.output_path.clone(),
+                source_format: "csv".into(),
+                target_format: "xml".into(),
+                category: "data".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("CSV -> XML failed");
+        let xml_text = fs::read_to_string(&xml_res.output_path).unwrap();
+        assert!(xml_text.contains("<name>Alice</name>"));
+
+        let back_json = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: xml_res.output_path.clone(),
+                source_format: "xml".into(),
+                target_format: "json".into(),
+                category: "data".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("XML -> JSON failed");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&back_json.output_path).unwrap()).unwrap();
+        assert!(parsed.to_string().contains("Alice"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ffmpeg_media_conversions() {
+        let Some(ffmpeg) = media::find_ffmpeg() else {
+            eprintln!("Skipping FFmpeg test: ffmpeg binary not found");
+            return;
+        };
+
+        let dir = std::env::temp_dir().join("omniconverter_test_media");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Generate a real 1.5s synthetic MP4 with video + audio
+        let mp4_path = dir.join("clip.mp4");
+        let synth = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1.5:size=320x240:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&mp4_path)
+            .output()
+            .expect("Failed to generate synthetic test MP4");
+        assert!(synth.status.success(), "FFmpeg synthetic clip failed");
+
+        // 1. MP4 -> MP3 audio extraction with real progress
+        let mut progress_steps = Vec::new();
+        let mp3_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: Some("vid1".into()),
+                input_path: mp4_path.to_string_lossy().to_string(),
+                source_format: "mp4".into(),
+                target_format: "mp3".into(),
+                category: "video".into(),
+                options: base_options(&dir),
+            },
+            |p| progress_steps.push(p),
+        )
+        .expect("MP4 -> MP3 failed");
+        assert!(mp3_res.output_bytes > 1000);
+        assert!(progress_steps.contains(&100));
+
+        // 2. MP4 -> MKV Stream Copy
+        let mut copy_opts = base_options(&dir);
+        copy_opts.stream_copy = true;
+        let mkv_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: mp4_path.to_string_lossy().to_string(),
+                source_format: "mp4".into(),
+                target_format: "mkv".into(),
+                category: "video".into(),
+                options: copy_opts,
+            },
+            |_| {},
+        )
+        .expect("MP4 -> MKV stream copy failed");
+        assert!(mkv_res.output_bytes > 1000);
+
+        // 3. MP4 -> GIF (palette-based)
+        let gif_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: mp4_path.to_string_lossy().to_string(),
+                source_format: "mp4".into(),
+                target_format: "gif".into(),
+                category: "video".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("MP4 -> GIF failed");
+        assert!(gif_res.output_bytes > 1000);
+
+        // 4. MP4 -> MP4 target MB (Discord style)
+        let mut discord_opts = base_options(&dir);
+        discord_opts.video_target_mb = Some(1.0);
+        discord_opts.video_resolution = "480p".into();
+        discord_opts.overwrite_policy = "suffix".into();
+        discord_opts.filename_suffix = "_discord".into();
+        let disc_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: mp4_path.to_string_lossy().to_string(),
+                source_format: "mp4".into(),
+                target_format: "mp4".into(),
+                category: "video".into(),
+                options: discord_opts,
+            },
+            |_| {},
+        )
+        .expect("MP4 -> MP4 target MB failed");
+        assert!(disc_res.output_bytes > 1000 && disc_res.output_bytes < 1_048_576);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

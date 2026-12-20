@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -465,12 +466,13 @@ async function runQueueConversion(): Promise<void> {
 
   for (const item of targets) {
     item.status = "converting";
-    item.progress = 42;
+    item.progress = 5;
     renderApp();
 
     try {
       const result = await invoke<ConvertResult>("convert_file", {
         req: {
+          itemId: item.id,
           inputPath: item.file.path,
           sourceFormat: item.file.detectedFormat || item.file.extension,
           targetFormat: item.targetFormat,
@@ -486,6 +488,11 @@ async function runQueueConversion(): Promise<void> {
             imageScalePercent: state.options.imageScalePercent,
             stripMetadata: state.options.stripMetadata,
             jpgBackground: state.options.jpgBackground,
+            videoPreset: state.options.videoPreset,
+            videoResolution: state.options.videoResolution,
+            videoTargetMb: state.options.videoTargetMb,
+            streamCopy: state.options.streamCopy,
+            audioBitrate: state.options.audioBitrate,
             dataPrettyPrint: state.options.dataPrettyPrint,
             csvDelimiter: state.options.csvDelimiter,
           },
@@ -541,7 +548,12 @@ function renderStatusMeta(item: QueueItem): {
     case "queued":
       return { label: "In coda", cls: "muted", barCls: "", barWidth: 10 };
     case "converting":
-      return { label: "Conversione…", cls: "", barCls: "", barWidth: 55 };
+      return {
+        label: item.progress > 0 ? `${item.progress}%` : "Conversione…",
+        cls: "",
+        barCls: "",
+        barWidth: Math.max(5, item.progress),
+      };
     case "done":
       return {
         label: item.skipped
@@ -837,10 +849,10 @@ function renderListItem(item: QueueItem): string {
       <div class="file-row-body">
         <div class="file-row-top">
           <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
-          <span class="file-status-text ${st.cls} tabular">${escapeHtml(st.label)}</span>
+          <span class="file-status-text ${st.cls} tabular" data-progress-label="${item.id}">${escapeHtml(st.label)}</span>
         </div>
         <div class="file-progress-track">
-          <div class="file-progress-fill ${st.barCls}" style="width: ${st.barWidth}%"></div>
+          <div class="file-progress-fill ${st.barCls}" data-progress-bar="${item.id}" style="width: ${st.barWidth}%"></div>
         </div>
         ${
           item.status === "error" && item.errorMessage
@@ -918,12 +930,12 @@ function renderPermuteTile(item: QueueItem): string {
           </div>
           <div class="file-row-bottom tabular" style="margin-top: 3px;">
             <span>${formatBytes(item.file.sizeBytes)} · ${escapeHtml(CATEGORY_META[item.file.category].shortLabel)}</span>
-            <span class="file-status-text ${st.cls}">${escapeHtml(st.label)}</span>
+            <span class="file-status-text ${st.cls}" data-progress-label="${item.id}">${escapeHtml(st.label)}</span>
           </div>
         </div>
 
         <div class="file-progress-track">
-          <div class="file-progress-fill ${st.barCls}" style="width: ${st.barWidth}%"></div>
+          <div class="file-progress-fill ${st.barCls}" data-progress-bar="${item.id}" style="width: ${st.barWidth}%"></div>
         </div>
 
         ${
@@ -1611,6 +1623,28 @@ async function setupTauriNativeHooks(): Promise<void> {
     });
   } catch (err) {
     console.warn("DragDrop hook unavailable:", err);
+  }
+
+  try {
+    await listen<{ itemId: string; progress: number }>(
+      "conversion-progress",
+      (event) => {
+        const { itemId, progress } = event.payload;
+        const item = state.queue.find((q) => q.id === itemId);
+        if (!item || item.status !== "converting") return;
+        item.progress = progress;
+        const bar = document.querySelector<HTMLElement>(
+          `[data-progress-bar="${itemId}"]`
+        );
+        const label = document.querySelector<HTMLElement>(
+          `[data-progress-label="${itemId}"]`
+        );
+        if (bar) bar.style.width = `${progress}%`;
+        if (label) label.textContent = `${progress}%`;
+      }
+    );
+  } catch (err) {
+    console.warn("Progress listener unavailable:", err);
   }
 
   try {

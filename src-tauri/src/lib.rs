@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tauri::Emitter;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -476,13 +477,34 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ConversionProgressEvent {
+    item_id: String,
+    progress: u8,
+}
+
 #[tauri::command]
 async fn convert_file(
+    app: tauri::AppHandle,
     req: converter::ConvertRequest,
 ) -> Result<converter::ConvertResult, String> {
-    tauri::async_runtime::spawn_blocking(move || converter::execute_conversion(&req))
-        .await
-        .map_err(|e| format!("Errore thread di conversione: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let item_id = req.item_id.clone();
+        converter::execute_conversion_with_progress(&req, |pct| {
+            if let Some(ref id) = item_id {
+                let _ = app.emit(
+                    "conversion-progress",
+                    ConversionProgressEvent {
+                        item_id: id.clone(),
+                        progress: pct,
+                    },
+                );
+            }
+        })
+    })
+    .await
+    .map_err(|e| format!("Errore thread di conversione: {}", e))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
