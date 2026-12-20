@@ -25,6 +25,8 @@ import type {
   FileCategory,
   FileInfo,
   FormatOption,
+  HistoryEntry,
+  HistorySource,
   ImageComparisonPreview,
   PresetDefinition,
   QueueItem,
@@ -38,6 +40,9 @@ type AdvancedTab = "general" | "image" | "media" | "data";
 type AdvancedScope = "global" | "item";
 type QueueViewMode = "list" | "tiles";
 type QueueFilter = "all" | "ready" | "done" | "error";
+type MainTab = "queue" | "history";
+type HistoryStatusFilter = "all" | "done" | "error";
+type HistoryCategoryFilter = "all" | FileCategory;
 type UpdaterStatus =
   | "idle"
   | "checking"
@@ -127,10 +132,17 @@ interface WatchModalState {
 
 interface AppState {
   theme: ThemeMode;
+  mainTab: MainTab;
   viewMode: QueueViewMode;
   queue: QueueItem[];
   queueFilter: QueueFilter;
   selectedItemId: string | null;
+  history: HistoryEntry[];
+  historyLoaded: boolean;
+  historyQuery: string;
+  historyStatusFilter: HistoryStatusFilter;
+  historyCategoryFilter: HistoryCategoryFilter;
+  historyConfirmClear: boolean;
   activePresetId: string | null;
   customPresets: PresetDefinition[];
   deletingPresetId: string | null;
@@ -160,6 +172,8 @@ const THEME_STORAGE_KEY = "omniconverter.theme";
 const PREFS_STORAGE_KEY = "omniconverter.prefs.v1";
 const CUSTOM_PRESETS_STORAGE_KEY = "omniconverter.customPresets.v1";
 const WATCH_FOLDERS_STORAGE_KEY = "omniconverter.watchFolders.v1";
+const HISTORY_FALLBACK_STORAGE_KEY = "omniconverter.history.v1";
+const MAX_HISTORY_ENTRIES = 500;
 
 const PRESET_CATEGORIES: FileCategory[] = [
   "image",
@@ -413,10 +427,17 @@ lastSavedWatchFoldersJson = JSON.stringify(initialWatchFolders);
 
 const state: AppState = {
   theme: loadInitialTheme(),
+  mainTab: "queue",
   viewMode: initialPrefs.viewMode,
   queue: [],
   queueFilter: "all",
   selectedItemId: null,
+  history: [],
+  historyLoaded: false,
+  historyQuery: "",
+  historyStatusFilter: "all",
+  historyCategoryFilter: "all",
+  historyConfirmClear: false,
   activePresetId: null,
   customPresets: initialCustomPresets,
   deletingPresetId: null,
@@ -455,6 +476,299 @@ const pendingAutoConvertIds: string[] = [];
 
 const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+function loadFallbackHistory(): HistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_FALLBACK_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as HistoryEntry[]).slice(0, MAX_HISTORY_ENTRIES);
+  } catch {
+    return [];
+  }
+}
+
+function saveFallbackHistory(entries: HistoryEntry[]): void {
+  try {
+    localStorage.setItem(
+      HISTORY_FALLBACK_STORAGE_KEY,
+      JSON.stringify(entries.slice(0, MAX_HISTORY_ENTRIES))
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+async function loadHistoryFromStore(silent = true): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const entries = await invoke<HistoryEntry[]>("load_history");
+      state.history = Array.isArray(entries) ? entries : [];
+      state.historyLoaded = true;
+      renderApp();
+      if (!silent) {
+        showToast("Cronologia aggiornata");
+      }
+      return;
+    } catch (err) {
+      console.warn("History load failed:", err);
+    }
+  }
+  state.history = loadFallbackHistory();
+  state.historyLoaded = true;
+  renderApp();
+}
+
+async function recordHistoryEntry(entry: HistoryEntry): Promise<void> {
+  let storedEntry: HistoryEntry = {
+    ...entry,
+    outputExists: entry.status !== "error" && Boolean(entry.outputPath),
+    inputExists: true,
+  };
+
+  if (isTauriRuntime()) {
+    try {
+      storedEntry = await invoke<HistoryEntry>("append_history_entry", { entry });
+    } catch (err) {
+      console.warn("History append failed:", err);
+    }
+  }
+
+  state.history = [
+    storedEntry,
+    ...state.history.filter((e) => e.id !== storedEntry.id),
+  ].slice(0, MAX_HISTORY_ENTRIES);
+  state.historyLoaded = true;
+
+  if (!isTauriRuntime()) {
+    saveFallbackHistory(state.history);
+  }
+}
+
+async function deleteHistoryEntry(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      await invoke<boolean>("delete_history_entry", { id });
+    } catch (err) {
+      showToast(`Errore eliminazione voce: ${String(err)}`);
+      return;
+    }
+  }
+  state.history = state.history.filter((e) => e.id !== id);
+  if (!isTauriRuntime()) {
+    saveFallbackHistory(state.history);
+  }
+  renderApp();
+}
+
+async function clearHistoryEntries(
+  mode: "all" | "errors" | "missing"
+): Promise<void> {
+  let removed = 0;
+  if (isTauriRuntime()) {
+    try {
+      removed = await invoke<number>("clear_history", { mode });
+      const fresh = await invoke<HistoryEntry[]>("load_history");
+      state.history = Array.isArray(fresh) ? fresh : [];
+    } catch (err) {
+      showToast(`Errore pulizia cronologia: ${String(err)}`);
+      return;
+    }
+  } else {
+    const before = state.history.length;
+    if (mode === "errors") {
+      state.history = state.history.filter((e) => e.status !== "error");
+    } else if (mode === "missing") {
+      state.history = state.history.filter(
+        (e) => e.status === "error" || e.outputExists !== false
+      );
+    } else {
+      state.history = [];
+    }
+    removed = before - state.history.length;
+    saveFallbackHistory(state.history);
+  }
+
+  state.historyConfirmClear = false;
+  if (state.history.length === 0) {
+    state.historyQuery = "";
+    state.historyStatusFilter = "all";
+    state.historyCategoryFilter = "all";
+  }
+  renderApp();
+
+  if (removed > 0) {
+    if (mode === "missing") {
+      showToast(
+        removed === 1
+          ? "Rimossa 1 voce con file mancante"
+          : `Rimosse ${removed} voci con file mancanti`
+      );
+    } else if (mode === "errors") {
+      showToast(
+        removed === 1 ? "Rimosso 1 errore" : `Rimossi ${removed} errori`
+      );
+    } else {
+      showToast("Cronologia svuotata");
+    }
+  } else {
+    showToast("Nessuna voce da rimuovere");
+  }
+}
+
+async function requeueHistoryEntry(id: string): Promise<void> {
+  const entry = state.history.find((e) => e.id === id);
+  if (!entry) return;
+
+  let info: FileInfo | null = null;
+  if (isTauriRuntime()) {
+    try {
+      const inspected = await invoke<FileInfo[]>("inspect_files", {
+        paths: [entry.inputPath],
+        recursive: false,
+      });
+      info = inspected.find((f) => f.exists) ?? null;
+    } catch (err) {
+      showToast(`Impossibile leggere il file: ${String(err)}`);
+      return;
+    }
+  } else {
+    const name = entry.fileName;
+    const dot = name.lastIndexOf(".");
+    const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    info = {
+      path: entry.inputPath,
+      name,
+      stem,
+      extension: ext,
+      detectedFormat: entry.sourceFormat || ext || "unknown",
+      category: entry.category,
+      sizeBytes: entry.inputBytes,
+      parentDir: "",
+      exists: true,
+      previewDataUrl: null,
+      durationSecs: null,
+    };
+  }
+
+  if (!info) {
+    entry.inputExists = false;
+    renderApp();
+    showToast("Il file originale non esiste più su disco");
+    return;
+  }
+
+  const newItem: QueueItem = {
+    id: uid(),
+    file: info,
+    targetFormat:
+      entry.targetFormat || getDefaultTargetFormat(info.category, info.detectedFormat),
+    status: "ready",
+    progress: 0,
+    activePresetId: null,
+    optionsOverride:
+      entry.optionsOverride && Object.keys(entry.optionsOverride).length > 0
+        ? { ...entry.optionsOverride }
+        : undefined,
+  };
+
+  state.queue.push(newItem);
+  state.selectedItemId = newItem.id;
+  state.mainTab = "queue";
+  state.queueFilter = "all";
+  renderApp();
+  showToast(`Rimesso in coda: ${info.name}`);
+}
+
+function getFilteredHistoryEntries(): HistoryEntry[] {
+  const q = state.historyQuery.trim().toLowerCase();
+  return state.history.filter((entry) => {
+    if (state.historyStatusFilter === "done" && entry.status === "error") {
+      return false;
+    }
+    if (state.historyStatusFilter === "error" && entry.status !== "error") {
+      return false;
+    }
+    if (
+      state.historyCategoryFilter !== "all" &&
+      entry.category !== state.historyCategoryFilter
+    ) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      entry.fileName.toLowerCase().includes(q) ||
+      entry.sourceFormat.toLowerCase().includes(q) ||
+      entry.targetFormat.toLowerCase().includes(q) ||
+      entry.inputPath.toLowerCase().includes(q) ||
+      (entry.outputPath ?? "").toLowerCase().includes(q) ||
+      (entry.engineUsed ?? "").toLowerCase().includes(q) ||
+      (entry.presetTitle ?? "").toLowerCase().includes(q) ||
+      (entry.errorMessage ?? "").toLowerCase().includes(q)
+    );
+  });
+}
+
+function formatElapsedMs(ms?: number | null): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return `${mins}m ${rem}s`;
+}
+
+function getHistoryDateGroup(
+  timestampMs: number,
+  now: Date
+): "Oggi" | "Ieri" | "Ultimi 7 giorni" | "Più vecchi" {
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  ).getTime();
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  if (timestampMs >= startOfToday) return "Oggi";
+  if (timestampMs >= startOfToday - oneDayMs) return "Ieri";
+  if (timestampMs >= startOfToday - 6 * oneDayMs) return "Ultimi 7 giorni";
+  return "Più vecchi";
+}
+
+const historyTimeFormatter = new Intl.DateTimeFormat("it-IT", {
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+const historyShortDateTimeFormatter = new Intl.DateTimeFormat("it-IT", {
+  day: "2-digit",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+const historyFullDateTimeFormatter = new Intl.DateTimeFormat("it-IT", {
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+function formatHistoryTimestamp(
+  timestampMs: number,
+  group: "Oggi" | "Ieri" | "Ultimi 7 giorni" | "Più vecchi"
+): { short: string; full: string } {
+  const d = new Date(timestampMs);
+  if (Number.isNaN(d.getTime())) return { short: "", full: "" };
+  const short =
+    group === "Oggi" || group === "Ieri"
+      ? historyTimeFormatter.format(d)
+      : historyShortDateTimeFormatter.format(d);
+  return { short, full: historyFullDateTimeFormatter.format(d) };
+}
 
 function escapeHtml(raw: string): string {
   return raw
@@ -780,6 +1094,9 @@ async function addFilePaths(
 
   if (added > 0 && !state.selectedItemId) {
     state.selectedItemId = state.queue[0]?.id ?? null;
+  }
+  if (added > 0 && state.mainTab !== "queue") {
+    state.mainTab = "queue";
   }
 
   renderApp();
@@ -1813,6 +2130,31 @@ async function convertItems(targets: QueueItem[]): Promise<void> {
         item.elapsedMs = result.elapsedMs;
         item.skipped = result.skipped;
         okCount++;
+
+        const presetTitle = findPresetById(item.activePresetId)?.title ?? null;
+        const entrySource: HistorySource = item.source ?? "manual";
+        void recordHistoryEntry({
+          id: uid(),
+          timestampMs: Date.now(),
+          fileName: item.file.name,
+          inputPath: item.file.path,
+          outputPath: result.outputPath,
+          sourceFormat: item.file.detectedFormat || item.file.extension || "unknown",
+          targetFormat: item.targetFormat,
+          category: item.file.category,
+          status: result.skipped ? "skipped" : "done",
+          inputBytes: result.inputBytes || item.file.sizeBytes,
+          outputBytes: result.outputBytes,
+          elapsedMs: result.elapsedMs,
+          engineUsed: result.engineUsed || null,
+          source: entrySource,
+          presetTitle,
+          errorMessage: null,
+          optionsOverride:
+            item.optionsOverride && Object.keys(item.optionsOverride).length > 0
+              ? { ...item.optionsOverride }
+              : null,
+        });
       } catch (err) {
         const msg = String(err);
         if (msg.includes("__CANCELLED__") || cancelledItemIds.has(item.id)) {
@@ -1825,6 +2167,31 @@ async function convertItems(targets: QueueItem[]): Promise<void> {
           item.progress = 100;
           item.errorMessage = msg;
           errCount++;
+
+          const presetTitle = findPresetById(item.activePresetId)?.title ?? null;
+          const entrySource: HistorySource = item.source ?? "manual";
+          void recordHistoryEntry({
+            id: uid(),
+            timestampMs: Date.now(),
+            fileName: item.file.name,
+            inputPath: item.file.path,
+            outputPath: null,
+            sourceFormat: item.file.detectedFormat || item.file.extension || "unknown",
+            targetFormat: item.targetFormat,
+            category: item.file.category,
+            status: "error",
+            inputBytes: item.file.sizeBytes,
+            outputBytes: null,
+            elapsedMs: null,
+            engineUsed: null,
+            source: entrySource,
+            presetTitle,
+            errorMessage: msg,
+            optionsOverride:
+              item.optionsOverride && Object.keys(item.optionsOverride).length > 0
+                ? { ...item.optionsOverride }
+                : null,
+          });
         }
       } finally {
         activeCount--;
@@ -3392,8 +3759,273 @@ function renderPermuteTile(item: QueueItem): string {
   `;
 }
 
+function renderHistoryRow(
+  entry: HistoryEntry,
+  group: "Oggi" | "Ieri" | "Ultimi 7 giorni" | "Più vecchi"
+): string {
+  const isError = entry.status === "error";
+  const isSkipped = entry.status === "skipped";
+  const outputMissing = !isError && entry.outputExists === false;
+  const inputMissing = entry.inputExists === false;
+  const ts = formatHistoryTimestamp(entry.timestampMs, group);
+  const srcFmt = (entry.sourceFormat || "?").toUpperCase();
+  const dstFmt = (entry.targetFormat || "?").toUpperCase();
+  const elapsed = formatElapsedMs(entry.elapsedMs);
+
+  const sourcePill =
+    entry.source === "clipboard"
+      ? `<span class="item-source-pill clipboard" title="Incollato dagli appunti">Appunti</span>`
+      : entry.source === "watch"
+        ? `<span class="item-source-pill watch" title="Convertito da Watch Folder">Watch</span>`
+        : "";
+
+  const presetPill = entry.presetTitle
+    ? `<span class="history-preset-pill" title="Preset usato">${escapeHtml(entry.presetTitle)}</span>`
+    : "";
+
+  let statusMeta = "";
+  if (isError) {
+    const errText = entry.errorMessage || "Errore durante la conversione";
+    statusMeta = `<span class="history-err-text" title="${escapeHtml(errText)}">${escapeHtml(errText)}</span>`;
+  } else if (isSkipped) {
+    statusMeta = `<span class="history-badge-muted">Saltato (già esistente)</span>`;
+  } else if (
+    entry.outputBytes !== null &&
+    entry.outputBytes !== undefined &&
+    entry.inputBytes > 0
+  ) {
+    statusMeta = `<span class="history-size-delta tabular">${formatBytes(entry.inputBytes)} → ${formatSizeDelta(entry.inputBytes, entry.outputBytes)}</span>`;
+  } else if (entry.outputBytes !== null && entry.outputBytes !== undefined) {
+    statusMeta = `<span class="history-size-delta tabular">${formatBytes(entry.outputBytes)}</span>`;
+  }
+
+  return `
+    <article class="history-row ${isError ? "is-error" : ""} ${outputMissing ? "is-missing" : ""}">
+      <div class="history-cat-icon cat-${entry.category}" aria-hidden="true">
+        ${getCategoryIcon(entry.category)}
+      </div>
+
+      <div class="history-main">
+        <div class="history-title-line">
+          <span class="history-filename" title="${escapeHtml(entry.outputPath || entry.inputPath)}">${escapeHtml(entry.fileName)}</span>
+          ${sourcePill}
+          ${presetPill}
+          ${outputMissing ? `<span class="history-missing-pill" title="Il file di output non è più nel percorso originale">File spostato</span>` : ""}
+          <span class="history-time tabular" title="${escapeHtml(ts.full)}">${escapeHtml(ts.short)}</span>
+        </div>
+
+        <div class="history-meta-line">
+          <span class="history-flow-pill">
+            <span>${escapeHtml(srcFmt)}</span>
+            ${ICONS.arrowRight}
+            <strong>${escapeHtml(dstFmt)}</strong>
+          </span>
+          ${entry.engineUsed ? `<span class="history-engine-pill">${escapeHtml(entry.engineUsed)}</span>` : ""}
+          ${elapsed ? `<span class="history-elapsed tabular">${escapeHtml(elapsed)}</span>` : ""}
+          ${statusMeta}
+        </div>
+      </div>
+
+      <div class="history-actions">
+        ${
+          !isError && entry.outputPath
+            ? `
+          <button
+            type="button"
+            class="mini-icon-btn"
+            data-action="open-history-output"
+            data-history-id="${entry.id}"
+            title="${outputMissing ? "File di output non più disponibile" : "Apri file convertito"}"
+            ${outputMissing ? "disabled" : ""}
+          >${ICONS.openFile}</button>
+          <button
+            type="button"
+            class="mini-icon-btn"
+            data-action="reveal-history-output"
+            data-history-id="${entry.id}"
+            title="${outputMissing ? "File di output non più disponibile" : "Mostra nella cartella"}"
+            ${outputMissing ? "disabled" : ""}
+          >${ICONS.external}</button>
+        `
+            : ""
+        }
+        <button
+          type="button"
+          class="mini-icon-btn"
+          data-action="requeue-history"
+          data-history-id="${entry.id}"
+          title="${inputMissing ? "File originale non trovato su disco" : "Rimetti in coda con le stesse impostazioni"}"
+          ${inputMissing ? "disabled" : ""}
+        >${ICONS.requeue}</button>
+        <button
+          type="button"
+          class="mini-icon-btn danger"
+          data-action="delete-history-entry"
+          data-history-id="${entry.id}"
+          title="Rimuovi dalla cronologia"
+        >${ICONS.x}</button>
+      </div>
+    </article>
+  `;
+}
+
+function renderHistoryListContent(): string {
+  const filtered = getFilteredHistoryEntries();
+  if (filtered.length === 0) {
+    return `
+      <div class="queue-filter-empty">
+        Nessuna voce corrisponde ai filtri attuali.
+        <button type="button" class="link-btn" data-action="reset-history-filters">Ripristina filtri</button>
+      </div>
+    `;
+  }
+
+  const now = new Date();
+  const groupOrder: Array<"Oggi" | "Ieri" | "Ultimi 7 giorni" | "Più vecchi"> = [
+    "Oggi",
+    "Ieri",
+    "Ultimi 7 giorni",
+    "Più vecchi",
+  ];
+  const buckets = new Map<
+    "Oggi" | "Ieri" | "Ultimi 7 giorni" | "Più vecchi",
+    HistoryEntry[]
+  >();
+
+  for (const entry of filtered) {
+    const g = getHistoryDateGroup(entry.timestampMs, now);
+    const list = buckets.get(g) ?? [];
+    list.push(entry);
+    buckets.set(g, list);
+  }
+
+  return groupOrder
+    .map((group) => {
+      const items = buckets.get(group);
+      if (!items || items.length === 0) return "";
+      return `
+        <section class="history-group">
+          <div class="history-group-head">
+            <span class="history-group-title">${group}</span>
+            <span class="history-group-count tabular">${items.length}</span>
+          </div>
+          <div class="history-list">
+            ${items.map((entry) => renderHistoryRow(entry, group)).join("")}
+          </div>
+        </section>
+      `;
+    })
+    .join("");
+}
+
+function renderHistoryPaneBody(): string {
+  const all = state.history;
+  if (all.length === 0) {
+    return `
+      <div class="history-empty-state">
+        <div class="empty-icon-circle">${ICONS.history}</div>
+        <h3 class="empty-title">Nessuna conversione in cronologia</h3>
+        <p class="empty-desc">
+          Ogni file convertito (manuale, da appunti o Watch Folder) viene salvato automaticamente qui tra una sessione e l'altra.
+        </p>
+        <div class="empty-actions">
+          <button type="button" class="btn-fluent-primary" data-action="set-main-tab" data-tab="queue">
+            <span>Vai alla coda</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  const doneEntries = all.filter((e) => e.status === "done");
+  const errorEntries = all.filter((e) => e.status === "error");
+  const sizedEntries = doneEntries.filter(
+    (e) => e.inputBytes > 0 && e.outputBytes !== null && e.outputBytes !== undefined
+  );
+  const totalIn = sizedEntries.reduce((acc, e) => acc + e.inputBytes, 0);
+  const totalOut = sizedEntries.reduce((acc, e) => acc + (e.outputBytes ?? 0), 0);
+  const savedBytes = totalIn - totalOut;
+  const savedPct = totalIn > 0 ? Math.round((savedBytes / totalIn) * 100) : 0;
+  const savedDisplay =
+    totalIn === 0
+      ? "—"
+      : savedBytes >= 0
+        ? `${formatBytes(savedBytes)} (${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})`
+        : `+${formatBytes(Math.abs(savedBytes))}`;
+
+  return `
+    <div class="history-stats-bar" aria-label="Riepilogo cronologia">
+      <div class="history-stat-card">
+        <span class="history-stat-label">Completate</span>
+        <strong class="history-stat-value tabular">${doneEntries.length}</strong>
+      </div>
+      <div class="history-stat-card ${savedBytes > 0 ? "positive" : ""}">
+        <span class="history-stat-label">Spazio risparmiato</span>
+        <strong class="history-stat-value tabular">${savedDisplay}</strong>
+      </div>
+      <button
+        type="button"
+        class="history-stat-card clickable ${errorEntries.length > 0 ? "has-err" : ""}"
+        data-action="set-history-status"
+        data-status="${state.historyStatusFilter === "error" ? "all" : "error"}"
+        title="${errorEntries.length > 0 ? "Filtra solo gli errori" : "Nessun errore registrato"}"
+        ${errorEntries.length === 0 ? "disabled" : ""}
+      >
+        <span class="history-stat-label">Errori</span>
+        <strong class="history-stat-value tabular">${errorEntries.length}</strong>
+      </button>
+    </div>
+
+    <div class="history-toolbar">
+      <div class="history-search-wrap">
+        ${ICONS.search}
+        <input
+          type="text"
+          id="history-search-input"
+          class="history-search-input"
+          placeholder="Cerca file, formato, motore o preset…"
+          value="${escapeHtml(state.historyQuery)}"
+          aria-label="Cerca nella cronologia"
+        />
+        ${
+          state.historyQuery
+            ? `<button type="button" class="history-search-clear" data-action="clear-history-query" title="Pulisci ricerca" aria-label="Pulisci ricerca">${ICONS.x}</button>`
+            : ""
+        }
+      </div>
+
+      <div class="history-toolbar-right">
+        <div class="filter-pills" role="group" aria-label="Filtra per stato">
+          <button type="button" class="filter-pill ${state.historyStatusFilter === "all" ? "active" : ""}" data-action="set-history-status" data-status="all">Tutti <span class="tabular">${all.length}</span></button>
+          <button type="button" class="filter-pill ok ${state.historyStatusFilter === "done" ? "active" : ""}" data-action="set-history-status" data-status="done">Completati <span class="tabular">${all.length - errorEntries.length}</span></button>
+          ${errorEntries.length > 0 ? `<button type="button" class="filter-pill err ${state.historyStatusFilter === "error" ? "active" : ""}" data-action="set-history-status" data-status="error">Errori <span class="tabular">${errorEntries.length}</span></button>` : ""}
+        </div>
+
+        <select class="history-cat-select" data-history-cat="true" aria-label="Filtra per categoria">
+          <option value="all" ${state.historyCategoryFilter === "all" ? "selected" : ""}>Tutte le categorie</option>
+          <option value="image" ${state.historyCategoryFilter === "image" ? "selected" : ""}>Immagini</option>
+          <option value="video" ${state.historyCategoryFilter === "video" ? "selected" : ""}>Video</option>
+          <option value="audio" ${state.historyCategoryFilter === "audio" ? "selected" : ""}>Audio</option>
+          <option value="document" ${state.historyCategoryFilter === "document" ? "selected" : ""}>Documenti</option>
+          <option value="data" ${state.historyCategoryFilter === "data" ? "selected" : ""}>Dati</option>
+          <option value="archive" ${state.historyCategoryFilter === "archive" ? "selected" : ""}>Archivi</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="history-list-container">
+      ${renderHistoryListContent()}
+    </div>
+  `;
+}
+
 function renderMainPane(): string {
   const count = state.queue.length;
+  const historyCount = state.history.length;
+  const isHistoryTab = state.mainTab === "history";
+  const missingHistoryCount = state.history.filter(
+    (e) => e.status !== "error" && e.outputExists === false
+  ).length;
   const totalBytes = state.queue.reduce((acc, q) => acc + q.file.sizeBytes, 0);
   const modified = countModifiedOptions();
   const outSummary =
@@ -3441,59 +4073,119 @@ function renderMainPane(): string {
           ? "Converti 1 file"
           : `Converti ${pendingToConvert} file`;
 
+  const subtitleText = isHistoryTab
+    ? historyCount === 0
+      ? "Storico locale delle conversioni recenti (max 500 voci)"
+      : `${historyCount} ${historyCount === 1 ? "voce salvata" : "voci salvate"} · Persistenza locale`
+    : count === 0
+      ? "Trascina file o scegli un preset a sinistra per iniziare"
+      : `${count} ${count === 1 ? "file attivo" : "file attivi"} · ${formatBytes(totalBytes)} · Elaborazione locale`;
+
   return `
     <main class="fluent-pane">
       <header class="pane-header">
-        <div>
-          <h2 class="pane-title">Coda di conversione</h2>
-          <p class="pane-subtitle tabular">
-            ${
-              count === 0
-                ? "Trascina file o scegli un preset a sinistra per iniziare"
-                : `${count} ${count === 1 ? "file attivo" : "file attivi"} · ${formatBytes(totalBytes)} · Elaborazione locale`
-            }
-          </p>
+        <div class="pane-title-group">
+          <div class="pane-tab-switch" role="tablist" aria-label="Vista principale">
+            <button
+              type="button"
+              role="tab"
+              aria-selected="${!isHistoryTab}"
+              class="pane-tab-btn ${!isHistoryTab ? "active" : ""}"
+              data-action="set-main-tab"
+              data-tab="queue"
+            >
+              <span>Coda</span>
+              ${count > 0 ? `<span class="pane-tab-count tabular">${count}</span>` : ""}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="${isHistoryTab}"
+              class="pane-tab-btn ${isHistoryTab ? "active" : ""}"
+              data-action="set-main-tab"
+              data-tab="history"
+              title="Cronologia conversioni (Ctrl+H)"
+            >
+              ${ICONS.history}
+              <span>Cronologia</span>
+              ${historyCount > 0 ? `<span class="pane-tab-count tabular">${historyCount}</span>` : ""}
+            </button>
+          </div>
+          <p class="pane-subtitle tabular">${subtitleText}</p>
         </div>
 
         <div class="pane-controls">
           ${
-            count > 0
+            isHistoryTab
               ? `
-            <button type="button" class="subtle-pill-btn" data-action="open-batch-picker" title="Applica lo stesso formato a tutti i file compatibili" ${state.isConverting ? "disabled" : ""}>
-              <span>Tutti in...</span>
-              ${ICONS.chevronDown}
+            <button type="button" class="subtle-pill-btn" data-action="refresh-history" title="Ricontrolla i file sul disco">
+              ${ICONS.refresh}
+              <span>Aggiorna</span>
             </button>
-
-            <div class="view-toggle" role="group" aria-label="Modalità vista">
-              <button type="button" class="view-toggle-btn ${state.viewMode === "list" ? "active" : ""}" data-action="set-view" data-view="list" title="Vista Lista (Fluent)">
-                ${ICONS.listView}
+            ${
+              missingHistoryCount > 0
+                ? `<button type="button" class="subtle-pill-btn" data-action="clear-history-missing" title="Rimuove dalla cronologia le voci il cui file di output è stato spostato o eliminato">
+                    <span>Pulisci mancanti (${missingHistoryCount})</span>
+                  </button>`
+                : ""
+            }
+            ${
+              historyCount > 0
+                ? state.historyConfirmClear
+                  ? `<div class="history-clear-confirm" role="group" aria-label="Conferma svuotamento cronologia">
+                      <span>Svuotare?</span>
+                      <button type="button" class="preset-confirm-btn danger" data-action="confirm-clear-history">Sì</button>
+                      <button type="button" class="preset-confirm-btn" data-action="cancel-clear-history">No</button>
+                    </div>`
+                  : `<button type="button" class="mini-icon-btn danger" data-action="ask-clear-history" title="Svuota tutta la cronologia">
+                      ${ICONS.trash}
+                    </button>`
+                : ""
+            }
+          `
+              : `
+            ${
+              count > 0
+                ? `
+              <button type="button" class="subtle-pill-btn" data-action="open-batch-picker" title="Applica lo stesso formato a tutti i file compatibili" ${state.isConverting ? "disabled" : ""}>
+                <span>Tutti in...</span>
+                ${ICONS.chevronDown}
               </button>
-              <button type="button" class="view-toggle-btn ${state.viewMode === "tiles" ? "active" : ""}" data-action="set-view" data-view="tiles" title="Vista Tile (Permute)">
-                ${ICONS.gridView}
-              </button>
-            </div>
 
-            <button type="button" class="mini-icon-btn danger" data-action="clear-queue" title="Svuota coda (Ctrl+Shift+Backspace)" ${state.isConverting ? "disabled" : ""}>
-              ${ICONS.trash}
+              <div class="view-toggle" role="group" aria-label="Modalità vista">
+                <button type="button" class="view-toggle-btn ${state.viewMode === "list" ? "active" : ""}" data-action="set-view" data-view="list" title="Vista Lista (Fluent)">
+                  ${ICONS.listView}
+                </button>
+                <button type="button" class="view-toggle-btn ${state.viewMode === "tiles" ? "active" : ""}" data-action="set-view" data-view="tiles" title="Vista Tile (Permute)">
+                  ${ICONS.gridView}
+                </button>
+              </div>
+
+              <button type="button" class="mini-icon-btn danger" data-action="clear-queue" title="Svuota coda (Ctrl+Shift+Backspace)" ${state.isConverting ? "disabled" : ""}>
+                ${ICONS.trash}
+              </button>
+            `
+                : ""
+            }
+
+            <button type="button" class="subtle-pill-btn ${state.advancedOpen ? "active" : ""}" data-action="toggle-advanced" title="Opzioni avanzate (Ctrl+,)">
+              ${ICONS.sliders}
+              <span>Avanzate</span>
+              ${modified > 0 ? `<span class="count-badge">${modified}</span>` : ""}
             </button>
           `
-              : ""
           }
-
-          <button type="button" class="subtle-pill-btn ${state.advancedOpen ? "active" : ""}" data-action="toggle-advanced" title="Opzioni avanzate (Ctrl+,)">
-            ${ICONS.sliders}
-            <span>Avanzate</span>
-            ${modified > 0 ? `<span class="count-badge">${modified}</span>` : ""}
-          </button>
         </div>
       </header>
 
-      ${renderAdvancedPanel()}
+      ${!isHistoryTab ? renderAdvancedPanel() : ""}
 
       <div class="pane-scroll">
         ${
-          count === 0
-            ? `
+          isHistoryTab
+            ? renderHistoryPaneBody()
+            : count === 0
+              ? `
           <div class="empty-dropzone" data-action="browse-files" role="button" tabindex="0">
             <div class="empty-icon-circle">${ICONS.upload}</div>
             <h3 class="empty-title">Trascina qui qualsiasi file o cartella</h3>
@@ -3517,7 +4209,7 @@ function renderMainPane(): string {
             <div class="empty-formats">PNG · JPG · WebP · HEIC · MP4 · MOV · MP3 · PDF · DOCX · JSON · CSV · ZIP</div>
           </div>
         `
-            : `
+              : `
           <div class="drop-cue-bar" data-action="browse-files" role="button" tabindex="0">
             ${ICONS.upload}
             <span>Trascina qui altri file, cartelle o incolla uno screenshot con Ctrl+V</span>
@@ -3567,6 +4259,9 @@ function renderMainPane(): string {
         }
       </div>
 
+      ${
+        !isHistoryTab
+          ? `
       <footer class="pane-footer">
         <div class="footer-left">
           <span class="footer-summary tabular" title="${escapeHtml(outSummary)}">
@@ -3595,6 +4290,9 @@ function renderMainPane(): string {
           </button>
         </div>
       </footer>
+      `
+          : ""
+      }
     </main>
   `;
 }
@@ -4815,12 +5513,92 @@ function setupEventListeners(): void {
       case "start-conversion":
         void runQueueConversion();
         break;
+      case "set-main-tab": {
+        const tab = actionEl.dataset.tab === "history" ? "history" : "queue";
+        if (state.mainTab !== tab) {
+          state.mainTab = tab;
+          state.historyConfirmClear = false;
+          if (tab === "history") {
+            void loadHistoryFromStore(true);
+          }
+          renderApp();
+        }
+        break;
+      }
+      case "refresh-history":
+        void loadHistoryFromStore(false);
+        break;
+      case "set-history-status": {
+        const nextStatus = actionEl.dataset.status as HistoryStatusFilter | undefined;
+        if (nextStatus === "all" || nextStatus === "done" || nextStatus === "error") {
+          state.historyStatusFilter = nextStatus;
+          renderApp();
+        }
+        break;
+      }
+      case "clear-history-query":
+        state.historyQuery = "";
+        renderApp();
+        break;
+      case "reset-history-filters":
+        state.historyQuery = "";
+        state.historyStatusFilter = "all";
+        state.historyCategoryFilter = "all";
+        renderApp();
+        break;
+      case "open-history-output": {
+        const historyId = actionEl.dataset.historyId;
+        const entry = state.history.find((e) => e.id === historyId);
+        if (entry?.outputPath && entry.outputExists !== false) {
+          void openFileInOs(entry.outputPath);
+        }
+        break;
+      }
+      case "reveal-history-output": {
+        const historyId = actionEl.dataset.historyId;
+        const entry = state.history.find((e) => e.id === historyId);
+        if (entry?.outputPath && entry.outputExists !== false) {
+          void revealFileInOs(entry.outputPath);
+        }
+        break;
+      }
+      case "requeue-history": {
+        const historyId = actionEl.dataset.historyId;
+        if (historyId) void requeueHistoryEntry(historyId);
+        break;
+      }
+      case "delete-history-entry": {
+        const historyId = actionEl.dataset.historyId;
+        if (historyId) void deleteHistoryEntry(historyId);
+        break;
+      }
+      case "clear-history-missing":
+        void clearHistoryEntries("missing");
+        break;
+      case "ask-clear-history":
+        state.historyConfirmClear = true;
+        renderApp();
+        break;
+      case "cancel-clear-history":
+        state.historyConfirmClear = false;
+        renderApp();
+        break;
+      case "confirm-clear-history":
+        void clearHistoryEntries("all");
+        break;
     }
   });
 
   root.addEventListener("input", (ev) => {
     const target = ev.target as HTMLInputElement | null;
     if (!target) return;
+
+    if (target.id === "history-search-input") {
+      state.historyQuery = target.value;
+      const container = document.getElementById("history-list-container");
+      if (container) container.innerHTML = renderHistoryListContent();
+      return;
+    }
 
     if (target.id === "format-picker-search") {
       state.pickerQuery = target.value;
@@ -4930,6 +5708,12 @@ function setupEventListeners(): void {
     const target = ev.target as HTMLSelectElement | HTMLInputElement | null;
     if (!target) return;
 
+    if (target.dataset.historyCat === "true") {
+      state.historyCategoryFilter = (target.value || "all") as HistoryCategoryFilter;
+      renderApp();
+      return;
+    }
+
     const selectKey = target.dataset.selectOpt as keyof AdvancedOptions | undefined;
     if (selectKey) {
       setActiveOptionValue(selectKey, target.value as AdvancedOptions[typeof selectKey]);
@@ -5031,15 +5815,29 @@ function setupEventListeners(): void {
       return;
     }
 
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "h") {
+      ev.preventDefault();
+      state.mainTab = state.mainTab === "history" ? "queue" : "history";
+      state.historyConfirmClear = false;
+      if (state.mainTab === "history") {
+        void loadHistoryFromStore(true);
+      }
+      renderApp();
+      return;
+    }
+
     if ((ev.ctrlKey || ev.metaKey) && ev.key === ",") {
       ev.preventDefault();
+      if (state.mainTab === "history") {
+        state.mainTab = "queue";
+      }
       state.advancedOpen = !state.advancedOpen;
       renderApp();
       return;
     }
 
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
-      if (state.queue.length > 0 && !state.isConverting) {
+      if (state.mainTab === "queue" && state.queue.length > 0 && !state.isConverting) {
         ev.preventDefault();
         void runQueueConversion();
       }
@@ -5202,6 +6000,7 @@ async function setupTauriNativeHooks(): Promise<void> {
   }
 
   void syncWatchFoldersToBackend();
+  void loadHistoryFromStore(true);
 
   try {
     state.appVersion = await getVersion();
@@ -6376,5 +7175,8 @@ window.addEventListener("DOMContentLoaded", () => {
   setupImagePreviewModalDialog();
   setupEventListeners();
   setupInstantTooltip();
+  if (!isTauriRuntime()) {
+    void loadHistoryFromStore(true);
+  }
   void setupTauriNativeHooks();
 });

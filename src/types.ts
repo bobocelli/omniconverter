@@ -149,3 +149,29 @@ export interface SystemCapabilities {
   defaultClipboardOutputDir?: string | null;
   engines: EngineStatus[];
 }
+
+export type HistoryStatus = "done" | "skipped" | "error";
+
+export type HistorySource = "manual" | "clipboard" | "watch";
+
+export interface HistoryEntry {
+  id: string;
+  timestampMs: number;
+  fileName: string;
+  inputPath: string;
+  outputPath?: string | null;
+  sourceFormat: string;
+  targetFormat: string;
+  category: FileCategory;
+  status: HistoryStatus;
+  inputBytes: number;
+  outputBytes?: number | null;
+  elapsedMs?: number | null;
+  engineUsed?: string | null;
+  source?: HistorySource | null;
+  presetTitle?: string | null;
+  errorMessage?: string | null;
+  optionsOverride?: Partial<AdvancedOptions> | null;
+  outputExists?: boolean;
+  inputExists?: boolean;
+}

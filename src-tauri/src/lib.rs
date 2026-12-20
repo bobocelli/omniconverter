@@ -1,7 +1,9 @@
 mod converter;
+mod history;
 mod watcher;
 
 use converter::cancel::JobRegistry;
+use history::{HistoryEntry, HistoryEntryView, HistoryStore};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
@@ -10,7 +12,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use watcher::{WatchManager, WatchRuleConfig};
 
@@ -767,6 +769,35 @@ fn cancel_all_conversions(registry: tauri::State<'_, Arc<JobRegistry>>) -> usize
     registry.cancel_all()
 }
 
+#[tauri::command]
+fn load_history(store: tauri::State<'_, Arc<HistoryStore>>) -> Vec<HistoryEntryView> {
+    store.list()
+}
+
+#[tauri::command]
+fn append_history_entry(
+    store: tauri::State<'_, Arc<HistoryStore>>,
+    entry: HistoryEntry,
+) -> Result<HistoryEntryView, String> {
+    store.append(entry)
+}
+
+#[tauri::command]
+fn delete_history_entry(
+    store: tauri::State<'_, Arc<HistoryStore>>,
+    id: String,
+) -> Result<bool, String> {
+    store.delete(&id)
+}
+
+#[tauri::command]
+fn clear_history(
+    store: tauri::State<'_, Arc<HistoryStore>>,
+    mode: Option<String>,
+) -> Result<usize, String> {
+    store.clear(mode.as_deref())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let job_registry = Arc::new(JobRegistry::default());
@@ -785,6 +816,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            let history_path = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("omniconverter"))
+                .join("history.json");
+            app.manage(Arc::new(HistoryStore::new(history_path)));
+
             #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
@@ -800,7 +838,11 @@ pub fn run() {
             cancel_conversion,
             cancel_all_conversions,
             save_clipboard_image,
-            sync_watch_folders
+            sync_watch_folders,
+            load_history,
+            append_history_entry,
+            delete_history_entry,
+            clear_history
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
