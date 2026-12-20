@@ -1,7 +1,10 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import {
   CATEGORY_META,
   DEFAULT_ADVANCED_OPTIONS,
@@ -27,6 +30,22 @@ import type {
 
 type AdvancedTab = "general" | "image" | "media" | "data";
 type QueueViewMode = "list" | "tiles";
+type UpdaterStatus =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "error";
+
+interface UpdaterState {
+  status: UpdaterStatus;
+  version: string | null;
+  notes: string | null;
+  progress: number;
+  dismissed: boolean;
+  error: string | null;
+}
 
 type PickerContext =
   | { kind: "item"; itemId: string; anchorRect: DOMRect }
@@ -49,6 +68,8 @@ interface AppState {
   pickerHighlightIndex: number;
   isConverting: boolean;
   isDragging: boolean;
+  appVersion: string;
+  updater: UpdaterState;
 }
 
 const THEME_STORAGE_KEY = "omniconverter.theme";
@@ -131,7 +152,18 @@ const state: AppState = {
   pickerHighlightIndex: 0,
   isConverting: false,
   isDragging: false,
+  appVersion: "",
+  updater: {
+    status: "idle",
+    version: null,
+    notes: null,
+    progress: 0,
+    dismissed: false,
+    error: null,
+  },
 };
+
+let pendingUpdateHandle: Update | null = null;
 
 const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -375,6 +407,118 @@ async function revealFileInOs(path: string): Promise<void> {
     await invoke("reveal_in_folder", { path });
   } catch (err) {
     showToast(`Impossibile aprire la cartella: ${String(err)}`);
+  }
+}
+
+async function checkForAppUpdates(manual = false): Promise<void> {
+  if (!isTauriRuntime()) {
+    if (manual) showToast("Aggiornamenti disponibili solo nell'app desktop");
+    return;
+  }
+  if (
+    state.updater.status === "checking" ||
+    state.updater.status === "downloading"
+  ) {
+    return;
+  }
+
+  state.updater.status = "checking";
+  state.updater.error = null;
+  if (manual) renderApp();
+
+  try {
+    const update = await check();
+    if (update) {
+      pendingUpdateHandle = update;
+      state.updater = {
+        status: "available",
+        version: update.version,
+        notes: update.body ?? null,
+        progress: 0,
+        dismissed: false,
+        error: null,
+      };
+      renderApp();
+      if (manual) {
+        showToast(`Aggiornamento v${update.version} disponibile`);
+      }
+    } else {
+      pendingUpdateHandle = null;
+      state.updater = {
+        status: "idle",
+        version: null,
+        notes: null,
+        progress: 0,
+        dismissed: false,
+        error: null,
+      };
+      renderApp();
+      if (manual) {
+        showToast("OmniConverter è già aggiornato");
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (manual) {
+      state.updater.status = "error";
+      state.updater.error = msg;
+      renderApp();
+      showToast("Impossibile verificare aggiornamenti");
+    } else {
+      state.updater.status = "idle";
+      console.warn("Silent update check skipped:", msg);
+    }
+  }
+}
+
+async function installPendingUpdate(): Promise<void> {
+  if (!pendingUpdateHandle || state.updater.status === "downloading") return;
+
+  state.updater.status = "downloading";
+  state.updater.progress = 0;
+  state.updater.error = null;
+  renderApp();
+
+  let downloaded = 0;
+  let contentLength = 0;
+
+  try {
+    await pendingUpdateHandle.downloadAndInstall((event) => {
+      switch (event.event) {
+        case "Started":
+          contentLength = event.data.contentLength ?? 0;
+          break;
+        case "Progress": {
+          downloaded += event.data.chunkLength;
+          const pct =
+            contentLength > 0
+              ? Math.min(100, Math.round((downloaded / contentLength) * 100))
+              : 0;
+          state.updater.progress = pct;
+          const bar = document.querySelector<HTMLElement>("[data-updater-bar]");
+          const label = document.querySelector<HTMLElement>(
+            "[data-updater-pct]"
+          );
+          if (bar) bar.style.width = `${pct}%`;
+          if (label) label.textContent = contentLength > 0 ? `${pct}%` : "…";
+          break;
+        }
+        case "Finished":
+          state.updater.progress = 100;
+          break;
+      }
+    });
+
+    state.updater.status = "ready";
+    renderApp();
+    showToast("Aggiornamento pronto, riavvio in corso...");
+    await relaunch();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    state.updater.status = "error";
+    state.updater.error = msg;
+    renderApp();
+    showToast("Errore durante l'aggiornamento");
   }
 }
 
@@ -692,6 +836,8 @@ function renderSidebar(): string {
       </div>
 
       <div class="sidebar-bottom">
+        ${renderUpdaterCard()}
+
         <button
           type="button"
           class="output-glass-card"
@@ -715,8 +861,76 @@ function renderSidebar(): string {
             <span>FFmpeg</span>
           </button>
         </div>
+
+        <div class="sidebar-version-row">
+          <span class="version-label">${state.appVersion ? `v${escapeHtml(state.appVersion)}` : "v0.1.0"}</span>
+          ${
+            state.updater.status === "available" && state.updater.dismissed
+              ? `<button type="button" class="update-link-btn has-update" data-action="show-update" title="Mostra aggiornamento disponibile">
+                  ${ICONS.download}
+                  <span>v${escapeHtml(state.updater.version ?? "")}</span>
+                </button>`
+              : `<button
+                  type="button"
+                  class="update-link-btn ${state.updater.status === "checking" ? "spinning" : ""}"
+                  data-action="check-updates"
+                  ${state.updater.status === "checking" || state.updater.status === "downloading" ? "disabled" : ""}
+                  title="Controlla se è disponibile una nuova versione"
+                >
+                  ${ICONS.refresh}
+                  <span>${state.updater.status === "checking" ? "Controllo…" : "Aggiornamenti"}</span>
+                </button>`
+          }
+        </div>
       </div>
     </aside>
+  `;
+}
+
+function renderUpdaterCard(): string {
+  const u = state.updater;
+  if (
+    u.dismissed ||
+    (u.status !== "available" &&
+      u.status !== "downloading" &&
+      u.status !== "ready")
+  ) {
+    return "";
+  }
+
+  return `
+    <div class="updater-card" role="status" aria-live="polite">
+      <div class="updater-card-head">
+        <span class="updater-card-title">
+          ${ICONS.download}
+          <span>Aggiornamento v${escapeHtml(u.version ?? "")}</span>
+        </span>
+        ${
+          u.status === "available"
+            ? `<button type="button" class="updater-dismiss-btn" data-action="dismiss-update" title="Nascondi" aria-label="Nascondi aggiornamento">${ICONS.x}</button>`
+            : ""
+        }
+      </div>
+      ${
+        u.status === "available"
+          ? `<button type="button" class="updater-install-btn" data-action="install-update">
+              Installa e riavvia
+            </button>`
+          : u.status === "downloading"
+          ? `<div class="updater-progress-wrap">
+              <div class="updater-progress-meta">
+                <span>Download in corso…</span>
+                <span data-updater-pct>${u.progress}%</span>
+              </div>
+              <div class="updater-progress-track">
+                <div class="updater-progress-fill" data-updater-bar style="width: ${u.progress}%"></div>
+              </div>
+            </div>`
+          : `<button type="button" class="updater-install-btn" data-action="relaunch-app">
+              Riavvia ora
+            </button>`
+      }
+    </div>
   `;
 }
 
@@ -1577,6 +1791,23 @@ function setupEventListeners(): void {
       case "pick-output-dir":
         void pickOutputFolder();
         break;
+      case "check-updates":
+        void checkForAppUpdates(true);
+        break;
+      case "install-update":
+        void installPendingUpdate();
+        break;
+      case "relaunch-app":
+        void relaunch();
+        break;
+      case "dismiss-update":
+        state.updater.dismissed = true;
+        renderApp();
+        break;
+      case "show-update":
+        state.updater.dismissed = false;
+        renderApp();
+        break;
       case "apply-preset": {
         const presetId = actionEl.dataset.presetId;
         if (presetId) void applyPreset(presetId);
@@ -1909,6 +2140,12 @@ async function setupTauriNativeHooks(): Promise<void> {
   }
 
   try {
+    state.appVersion = await getVersion();
+  } catch (err) {
+    console.warn("App version unavailable:", err);
+  }
+
+  try {
     state.capabilities = await invoke<SystemCapabilities>(
       "get_system_capabilities"
     );
@@ -1916,6 +2153,10 @@ async function setupTauriNativeHooks(): Promise<void> {
   } catch (err) {
     console.warn("Capabilities probe failed:", err);
   }
+
+  window.setTimeout(() => {
+    void checkForAppUpdates(false);
+  }, 2500);
 }
 
 function setupInstantTooltip(): void {
