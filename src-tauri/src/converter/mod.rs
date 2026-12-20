@@ -1,4 +1,6 @@
+pub mod archives;
 pub mod data;
+pub mod documents;
 pub mod images;
 pub mod media;
 
@@ -17,6 +19,10 @@ fn default_video_resolution() -> String {
 
 fn default_audio_bitrate() -> String {
     "192k".to_string()
+}
+
+fn default_pdf_compression() -> String {
+    "balanced".to_string()
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -44,6 +50,8 @@ pub struct ConvertOptions {
     pub audio_bitrate: String,
     pub data_pretty_print: bool,
     pub csv_delimiter: String,
+    #[serde(default = "default_pdf_compression")]
+    pub pdf_compression: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -75,10 +83,13 @@ pub fn resolve_output_path(
     target_ext: &str,
     options: &ConvertOptions,
 ) -> Result<(PathBuf, bool), String> {
-    let stem = input_path
+    let raw_stem = input_path
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| "Nome file di input non valido.".to_string())?;
+    let stem = raw_stem
+        .strip_suffix(".tar")
+        .unwrap_or(raw_stem);
 
     let target_dir = if options.output_mode == "custom" && !options.custom_output_dir.trim().is_empty() {
         let custom = PathBuf::from(&options.custom_output_dir);
@@ -92,7 +103,12 @@ pub fn resolve_output_path(
             .unwrap_or_else(|| PathBuf::from("."))
     };
 
-    let clean_ext = target_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let raw_clean_ext = target_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let clean_ext = if raw_clean_ext == "gz" || raw_clean_ext == "tgz" {
+        "tar.gz".to_string()
+    } else {
+        raw_clean_ext
+    };
     let base_name = if options.overwrite_policy == "suffix" {
         let suffix = if options.filename_suffix.is_empty() {
             "_converted"
@@ -178,9 +194,13 @@ where
     } else if media::supports_pair(&src, &dst) {
         media::convert_media(input_path, &output_path, &src, &dst, &req.options, on_progress)?;
         "FFmpeg"
+    } else if archives::supports_pair(&src, &dst) {
+        archives::convert_archive(input_path, &output_path, &src, &dst, on_progress)?
+    } else if documents::supports_pair(&src, &dst) {
+        documents::convert_document(input_path, &output_path, &src, &dst, &req.options, on_progress)?
     } else {
         return Err(format!(
-            "Conversione {} → {} non ancora collegata (PDF, Documenti Office e Archivi arrivano nello Step 5).",
+            "Conversione {} → {} non supportata.",
             src.to_uppercase(),
             dst.to_uppercase()
         ));
@@ -223,6 +243,7 @@ mod tests {
             audio_bitrate: "128k".into(),
             data_pretty_print: true,
             csv_delimiter: ";".into(),
+            pdf_compression: "balanced".into(),
         }
     }
 
@@ -481,6 +502,161 @@ mod tests {
         )
         .expect("MP4 -> MP4 target MB failed");
         assert!(disc_res.output_bytes > 1000 && disc_res.output_bytes < 1_048_576);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_archive_conversions_roundtrip() {
+        use std::io::{Read, Write};
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+        let dir = std::env::temp_dir().join("omniconverter_test_archives");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create a real ZIP with nested files
+        let zip_path = dir.join("bundle.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("hello.txt", opts).unwrap();
+            zw.write_all(b"Ciao da OmniConverter!").unwrap();
+            zw.start_file("sub/info.json", opts).unwrap();
+            zw.write_all(br#"{"ok":true}"#).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // 1. ZIP -> TAR.GZ (id = "gz")
+        let tgz_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: Some("arc1".into()),
+                input_path: zip_path.to_string_lossy().to_string(),
+                source_format: "zip".into(),
+                target_format: "gz".into(),
+                category: "archive".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("ZIP -> TAR.GZ failed");
+        assert!(tgz_res.output_path.ends_with(".tar.gz"));
+        assert!(tgz_res.output_bytes > 0);
+
+        // 2. TAR.GZ -> TAR
+        let tar_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: tgz_res.output_path.clone(),
+                source_format: "gz".into(),
+                target_format: "tar".into(),
+                category: "archive".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("TAR.GZ -> TAR failed");
+        assert!(tar_res.output_path.ends_with(".tar"));
+        assert!(tar_res.output_bytes > 0);
+
+        // 3. TAR -> ZIP (suffix so we don't overwrite original)
+        let mut back_opts = base_options(&dir);
+        back_opts.overwrite_policy = "suffix".into();
+        back_opts.filename_suffix = "_roundtrip".into();
+        let back_zip = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: tar_res.output_path.clone(),
+                source_format: "tar".into(),
+                target_format: "zip".into(),
+                category: "archive".into(),
+                options: back_opts,
+            },
+            |_| {},
+        )
+        .expect("TAR -> ZIP failed");
+
+        // Verify contents survived the full ZIP -> TAR.GZ -> TAR -> ZIP roundtrip
+        let f = fs::File::open(&back_zip.output_path).unwrap();
+        let mut archive = ZipArchive::new(f).unwrap();
+        let mut hello = String::new();
+        archive.by_name("hello.txt").unwrap().read_to_string(&mut hello).unwrap();
+        assert_eq!(hello, "Ciao da OmniConverter!");
+        let mut info = String::new();
+        archive.by_name("sub/info.json").unwrap().read_to_string(&mut info).unwrap();
+        assert_eq!(info, r#"{"ok":true}"#);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_documents_and_image_to_pdf() {
+        let dir = std::env::temp_dir().join("omniconverter_test_docs");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. PNG -> PDF (native Rust)
+        let mut img = RgbaImage::new(400, 300);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = Rgba([(x % 255) as u8, (y % 255) as u8, 200, 255]);
+        }
+        let png_path = dir.join("slide.png");
+        img.save(&png_path).unwrap();
+
+        let pdf_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: Some("doc1".into()),
+                input_path: png_path.to_string_lossy().to_string(),
+                source_format: "png".into(),
+                target_format: "pdf".into(),
+                category: "image".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("PNG -> PDF failed");
+        let pdf_bytes = fs::read(&pdf_res.output_path).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+        assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+        assert!(pdf_res.output_bytes > 500);
+
+        // 2. MD -> HTML -> TXT (native Rust)
+        let md_path = dir.join("readme.md");
+        fs::write(&md_path, "# Titolo Test\n\nCiao **mondo** da OmniConverter.\n").unwrap();
+
+        let html_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: md_path.to_string_lossy().to_string(),
+                source_format: "md".into(),
+                target_format: "html".into(),
+                category: "document".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("MD -> HTML failed");
+        let html = fs::read_to_string(&html_res.output_path).unwrap();
+        assert!(html.contains("<h1>Titolo Test</h1>"));
+        assert!(html.contains("<strong>mondo</strong>"));
+
+        let txt_res = execute_conversion_with_progress(
+            &ConvertRequest {
+                item_id: None,
+                input_path: html_res.output_path.clone(),
+                source_format: "html".into(),
+                target_format: "txt".into(),
+                category: "document".into(),
+                options: base_options(&dir),
+            },
+            |_| {},
+        )
+        .expect("HTML -> TXT failed");
+        let txt = fs::read_to_string(&txt_res.output_path).unwrap();
+        assert!(txt.contains("Titolo Test"));
+        assert!(txt.contains("Ciao mondo da OmniConverter."));
 
         let _ = fs::remove_dir_all(&dir);
     }

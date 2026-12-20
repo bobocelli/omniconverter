@@ -495,6 +495,7 @@ async function runQueueConversion(): Promise<void> {
             audioBitrate: state.options.audioBitrate,
             dataPrettyPrint: state.options.dataPrettyPrint,
             csvDelimiter: state.options.csvDelimiter,
+            pdfCompression: state.options.pdfCompression,
           },
         },
       });
