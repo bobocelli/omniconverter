@@ -1,4 +1,5 @@
 mod converter;
+mod watcher;
 
 use converter::cancel::JobRegistry;
 use serde::{Deserialize, Serialize};
@@ -6,9 +7,12 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 use tauri_plugin_opener::OpenerExt;
+use watcher::{WatchManager, WatchRuleConfig};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -18,6 +22,9 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MAX_EXPANDED_FILES: usize = 200;
 const MAX_INLINE_PREVIEW_BYTES: u64 = 512 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 100 * 1024 * 1024;
+const CLIPBOARD_CLEANUP_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+static CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +58,7 @@ pub struct SystemCapabilities {
     pub os: String,
     pub arch: String,
     pub cpu_count: usize,
+    pub default_clipboard_output_dir: Option<String>,
     pub engines: Vec<EngineStatus>,
 }
 
@@ -67,14 +75,11 @@ fn normalize_ext(raw: &str) -> String {
     }
 }
 
-fn sniff_magic_format(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = [0u8; 32];
-    let n = file.read(&mut buf).ok()?;
+fn sniff_magic_format_bytes(header: &[u8]) -> Option<String> {
+    let n = header.len();
     if n < 4 {
         return None;
     }
-    let header = &buf[..n];
 
     if header.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some("png".into());
@@ -143,6 +148,13 @@ fn sniff_magic_format(path: &Path) -> Option<String> {
     None
 }
 
+fn sniff_magic_format(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 32];
+    let n = file.read(&mut buf).ok()?;
+    sniff_magic_format_bytes(&buf[..n])
+}
+
 fn categorize_format(fmt: &str) -> &'static str {
     match fmt {
         "png" | "jpg" | "webp" | "avif" | "heic" | "gif" | "svg" | "ico" | "bmp" | "tiff"
@@ -205,7 +217,7 @@ fn build_inline_preview(path: &Path, fmt: &str, size_bytes: u64) -> Option<Strin
     None
 }
 
-fn inspect_single_file(path: &Path) -> FileInfo {
+pub(crate) fn inspect_single_file(path: &Path) -> FileInfo {
     let exists = path.exists();
     let name = path
         .file_name()
@@ -269,7 +281,7 @@ fn inspect_single_file(path: &Path) -> FileInfo {
     }
 }
 
-fn is_ignored_entry(path: &Path) -> bool {
+pub(crate) fn is_ignored_entry(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -457,8 +469,142 @@ fn get_system_capabilities() -> SystemCapabilities {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         cpu_count,
+        default_clipboard_output_dir: resolve_default_clipboard_output_dir(),
         engines,
     }
+}
+
+fn resolve_default_clipboard_output_dir() -> Option<String> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)?;
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() {
+        return Some(downloads.to_string_lossy().to_string());
+    }
+    let desktop = home.join("Desktop");
+    if desktop.is_dir() {
+        return Some(desktop.to_string_lossy().to_string());
+    }
+    if home.is_dir() {
+        return Some(home.to_string_lossy().to_string());
+    }
+    None
+}
+
+fn clipboard_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("omniconverter-clipboard")
+}
+
+fn format_utc_timestamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant civil_from_days algorithm (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        year, m, d, hour, minute, second
+    )
+}
+
+fn cleanup_old_clipboard_files(dir: &Path, max_age_secs: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if let Ok(age) = now.duration_since(modified) {
+            if age.as_secs() >= max_age_secs {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn save_clipboard_image_to_dir(
+    dir: &Path,
+    bytes: &[u8],
+    hint_ext: Option<&str>,
+) -> Result<FileInfo, String> {
+    if bytes.is_empty() {
+        return Err("Nessun dato immagine trovato negli appunti.".into());
+    }
+    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("L'immagine negli appunti supera il limite di 100 MB.".into());
+    }
+
+    let sniffed = sniff_magic_format_bytes(&bytes[..bytes.len().min(32)]);
+    let ext = sniffed
+        .filter(|f| categorize_format(f) == "image")
+        .or_else(|| {
+            hint_ext.and_then(|raw| {
+                let cleaned = normalize_ext(raw.trim().trim_start_matches('.'));
+                if categorize_format(&cleaned) == "image" {
+                    Some(cleaned)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| "png".to_string());
+
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Impossibile creare la cartella temporanea appunti: {}", e))?;
+
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamp = format_utc_timestamp(secs);
+    let seq = CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut candidate = dir.join(format!("appunti-{}.{}", stamp, ext));
+    if candidate.exists() {
+        candidate = dir.join(format!("appunti-{}-{}.{}", stamp, seq, ext));
+    }
+
+    fs::write(&candidate, bytes)
+        .map_err(|e| format!("Impossibile salvare l'immagine dagli appunti: {}", e))?;
+
+    Ok(inspect_single_file(&candidate))
+}
+
+#[tauri::command]
+fn save_clipboard_image(bytes: Vec<u8>, ext: Option<String>) -> Result<FileInfo, String> {
+    let dir = clipboard_temp_dir();
+    save_clipboard_image_to_dir(&dir, &bytes, ext.as_deref())
+}
+
+#[tauri::command]
+fn sync_watch_folders(
+    app: tauri::AppHandle,
+    watch_manager: tauri::State<'_, Arc<WatchManager>>,
+    rules: Vec<WatchRuleConfig>,
+) -> Result<(), String> {
+    watch_manager.sync_rules(app, rules)
 }
 
 #[tauri::command]
@@ -541,9 +687,11 @@ impl Drop for JobUnregisterGuard {
 async fn convert_file(
     app: tauri::AppHandle,
     registry: tauri::State<'_, Arc<JobRegistry>>,
+    watch_manager: tauri::State<'_, Arc<WatchManager>>,
     req: converter::ConvertRequest,
 ) -> Result<converter::ConvertResult, String> {
     let reg = Arc::clone(registry.inner());
+    let wm = Arc::clone(watch_manager.inner());
     let job_id = req
         .item_id
         .clone()
@@ -556,7 +704,7 @@ async fn convert_file(
             job_id,
         };
         let item_id = req.item_id.clone();
-        converter::execute_conversion_with_progress_and_cancel(
+        let res = converter::execute_conversion_with_progress_and_cancel(
             &req,
             &token,
             Some(reg.as_ref()),
@@ -571,7 +719,11 @@ async fn convert_file(
                     );
                 }
             },
-        )
+        );
+        if let Ok(ref converted) = res {
+            wm.register_output_path(Path::new(&converted.output_path));
+        }
+        res
     })
     .await
     .map_err(|e| format!("Errore thread di conversione: {}", e))?
@@ -619,9 +771,16 @@ fn cancel_all_conversions(registry: tauri::State<'_, Arc<JobRegistry>>) -> usize
 pub fn run() {
     let job_registry = Arc::new(JobRegistry::default());
     let exit_registry = Arc::clone(&job_registry);
+    let watch_manager = Arc::new(WatchManager::default());
+    let exit_watcher = Arc::clone(&watch_manager);
+
+    std::thread::spawn(|| {
+        cleanup_old_clipboard_files(&clipboard_temp_dir(), CLIPBOARD_CLEANUP_MAX_AGE_SECS);
+    });
 
     tauri::Builder::default()
         .manage(job_registry)
+        .manage(watch_manager)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -639,13 +798,61 @@ pub fn run() {
             convert_file,
             preview_image_comparison,
             cancel_conversion,
-            cancel_all_conversions
+            cancel_all_conversions,
+            save_clipboard_image,
+            sync_watch_folders
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
+                exit_watcher.stop();
                 exit_registry.cancel_all();
             }
         });
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+
+    #[test]
+    fn test_save_clipboard_image_and_magic_sniffing() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("omniconverter-clip-test-{}", nanos));
+
+        // Build a valid 2x2 PNG using image crate
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 120, 220, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        let info1 = save_clipboard_image_to_dir(&dir, &png_bytes, Some("jpg")).unwrap();
+        assert_eq!(info1.detected_format, "png", "magic bytes should override wrong hint");
+        assert_eq!(info1.category, "image");
+        assert!(info1.exists);
+        assert!(info1.preview_data_url.is_some());
+        assert!(Path::new(&info1.path).exists());
+
+        // Saving a second image in the same second should get a unique filename
+        let info2 = save_clipboard_image_to_dir(&dir, &png_bytes, None).unwrap();
+        assert_ne!(info1.path, info2.path);
+        assert!(Path::new(&info2.path).exists());
+
+        // Empty payload must fail cleanly
+        assert!(save_clipboard_image_to_dir(&dir, &[], None).is_err());
+
+        // Cleanup with max_age_secs = 0 removes both files
+        cleanup_old_clipboard_files(&dir, 0);
+        assert!(!Path::new(&info1.path).exists());
+        assert!(!Path::new(&info2.path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

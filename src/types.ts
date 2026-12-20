@@ -109,11 +109,29 @@ export interface QueueItem {
   progress: number;
   activePresetId: string | null;
   optionsOverride?: Partial<AdvancedOptions>;
+  source?: "clipboard" | "watch";
+  watchRuleId?: string;
   errorMessage?: string;
   outputPath?: string;
   outputBytes?: number;
   elapsedMs?: number;
   skipped?: boolean;
+}
+
+export type WatchOutputMode = "subfolder" | "same" | "custom";
+
+export interface WatchFolderRule {
+  id: string;
+  folderPath: string;
+  enabled: boolean;
+  recursive: boolean;
+  filterCategory: "all" | FileCategory;
+  presetId: string | null;
+  targetFormat: string;
+  outputMode: WatchOutputMode;
+  customOutputDir: string;
+  autoConvert: boolean;
+  processedCount: number;
 }
 
 export interface EngineStatus {
@@ -128,5 +146,6 @@ export interface SystemCapabilities {
   os: string;
   arch: string;
   cpuCount?: number;
+  defaultClipboardOutputDir?: string | null;
   engines: EngineStatus[];
 }

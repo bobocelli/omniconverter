@@ -30,6 +30,8 @@ import type {
   QueueItem,
   SystemCapabilities,
   ThemeMode,
+  WatchFolderRule,
+  WatchOutputMode,
 } from "./types";
 
 type AdvancedTab = "general" | "image" | "media" | "data";
@@ -104,6 +106,25 @@ interface ImagePreviewModalState {
   requestSeq: number;
 }
 
+interface WatchModalDraft {
+  folderPath: string;
+  enabled: boolean;
+  recursive: boolean;
+  filterCategory: "all" | FileCategory;
+  presetId: string | null;
+  targetFormat: string;
+  outputMode: WatchOutputMode;
+  customOutputDir: string;
+  autoConvert: boolean;
+}
+
+interface WatchModalState {
+  mode: "create" | "edit";
+  editingId: string | null;
+  draft: WatchModalDraft;
+  confirmDelete: boolean;
+}
+
 interface AppState {
   theme: ThemeMode;
   viewMode: QueueViewMode;
@@ -114,6 +135,9 @@ interface AppState {
   customPresets: PresetDefinition[];
   deletingPresetId: string | null;
   presetModal: PresetModalState | null;
+  watchFolders: WatchFolderRule[];
+  deletingWatchId: string | null;
+  watchModal: WatchModalState | null;
   imagePreviewModal: ImagePreviewModalState | null;
   advancedOpen: boolean;
   advancedTab: AdvancedTab;
@@ -135,6 +159,7 @@ interface AppState {
 const THEME_STORAGE_KEY = "omniconverter.theme";
 const PREFS_STORAGE_KEY = "omniconverter.prefs.v1";
 const CUSTOM_PRESETS_STORAGE_KEY = "omniconverter.customPresets.v1";
+const WATCH_FOLDERS_STORAGE_KEY = "omniconverter.watchFolders.v1";
 
 const PRESET_CATEGORIES: FileCategory[] = [
   "image",
@@ -286,9 +311,105 @@ function findPresetById(presetId: string | null): PresetDefinition | undefined {
   );
 }
 
+function loadWatchFolders(): WatchFolderRule[] {
+  try {
+    const raw = localStorage.getItem(WATCH_FOLDERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: WatchFolderRule[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const r = item as Partial<WatchFolderRule>;
+      if (typeof r.id !== "string" || !r.id.trim()) continue;
+      if (typeof r.folderPath !== "string" || !r.folderPath.trim()) continue;
+      const filterCat =
+        r.filterCategory === "all" ||
+        (typeof r.filterCategory === "string" &&
+          PRESET_CATEGORIES.includes(r.filterCategory as FileCategory))
+          ? (r.filterCategory as "all" | FileCategory)
+          : "all";
+      const outputMode: WatchOutputMode =
+        r.outputMode === "same" || r.outputMode === "custom"
+          ? r.outputMode
+          : "subfolder";
+      out.push({
+        id: r.id,
+        folderPath: r.folderPath,
+        enabled: r.enabled !== false,
+        recursive: Boolean(r.recursive),
+        filterCategory: filterCat,
+        presetId: typeof r.presetId === "string" && r.presetId.trim() ? r.presetId : null,
+        targetFormat:
+          typeof r.targetFormat === "string" && r.targetFormat.trim()
+            ? r.targetFormat
+            : "auto",
+        outputMode,
+        customOutputDir:
+          typeof r.customOutputDir === "string" ? r.customOutputDir : "",
+        autoConvert: r.autoConvert !== false,
+        processedCount:
+          typeof r.processedCount === "number" && Number.isFinite(r.processedCount)
+            ? Math.max(0, Math.floor(r.processedCount))
+            : 0,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+let lastSavedWatchFoldersJson = "";
+function persistWatchFoldersIfChanged(): void {
+  try {
+    const serialized = JSON.stringify(state.watchFolders);
+    if (serialized === lastSavedWatchFoldersJson) return;
+    lastSavedWatchFoldersJson = serialized;
+    localStorage.setItem(WATCH_FOLDERS_STORAGE_KEY, serialized);
+  } catch {
+    // ignore storage quota / private mode
+  }
+}
+
+function joinChildPath(parentDir: string, child: string): string {
+  const cleaned = parentDir.replace(/[\\/]+$/, "");
+  const sep = cleaned.includes("\\") ? "\\" : "/";
+  return `${cleaned}${sep}${child}`;
+}
+
+function getWatchRuleOutputDir(rule: WatchFolderRule): string | null {
+  if (rule.outputMode === "subfolder") {
+    return joinChildPath(rule.folderPath, "converted");
+  }
+  if (rule.outputMode === "custom" && rule.customOutputDir.trim()) {
+    return rule.customOutputDir.trim();
+  }
+  return null;
+}
+
+async function syncWatchFoldersToBackend(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("sync_watch_folders", {
+      rules: state.watchFolders.map((r) => ({
+        id: r.id,
+        folderPath: r.folderPath,
+        enabled: r.enabled,
+        recursive: r.recursive,
+        outputDir: getWatchRuleOutputDir(r),
+      })),
+    });
+  } catch (err) {
+    console.warn("Watch folder sync failed:", err);
+  }
+}
+
 const initialPrefs = loadSavedPrefs();
 const initialCustomPresets = loadCustomPresets();
 lastSavedCustomPresetsJson = JSON.stringify(initialCustomPresets);
+const initialWatchFolders = loadWatchFolders();
+lastSavedWatchFoldersJson = JSON.stringify(initialWatchFolders);
 
 const state: AppState = {
   theme: loadInitialTheme(),
@@ -300,6 +421,9 @@ const state: AppState = {
   customPresets: initialCustomPresets,
   deletingPresetId: null,
   presetModal: null,
+  watchFolders: initialWatchFolders,
+  deletingWatchId: null,
+  watchModal: null,
   imagePreviewModal: null,
   advancedOpen: initialPrefs.advancedOpen,
   advancedTab: "image",
@@ -327,6 +451,7 @@ const state: AppState = {
 
 let pendingUpdateHandle: Update | null = null;
 const cancelledItemIds = new Set<string>();
+const pendingAutoConvertIds: string[] = [];
 
 const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -577,7 +702,8 @@ function guessCategoryFallback(ext: string): FileCategory {
 
 async function addFilePaths(
   paths: string[],
-  presetOverride?: PresetDefinition | null
+  presetOverride?: PresetDefinition | null,
+  onlyExisting = false
 ): Promise<void> {
   if (!paths.length) return;
 
@@ -588,6 +714,9 @@ async function addFilePaths(
         paths,
         recursive: state.options.recursiveFolderImport,
       });
+      if (onlyExisting) {
+        inspected = inspected.filter((f) => f.exists);
+      }
     } catch (err) {
       showToast(`Errore lettura file: ${String(err)}`);
       return;
@@ -663,6 +792,193 @@ async function addFilePaths(
     );
   } else if (skipped > 0) {
     showToast("File già presenti in coda");
+  }
+}
+
+function extractLocalPathsFromText(text: string): string[] {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^["']|["']$/g, ""))
+    .filter(Boolean);
+  const paths: string[] = [];
+  for (const line of lines) {
+    if (
+      /^[a-zA-Z]:[\\/]/.test(line) ||
+      line.startsWith("\\\\") ||
+      (line.startsWith("/") && line.length > 2 && !line.startsWith("//"))
+    ) {
+      paths.push(line);
+    }
+  }
+  return paths;
+}
+
+function extFromImageMime(mime: string): string {
+  const sub = mime.toLowerCase().split("/")[1]?.split(";")[0]?.trim() ?? "";
+  if (sub === "jpeg") return "jpg";
+  if (sub === "svg+xml") return "svg";
+  if (sub === "x-icon" || sub === "vnd.microsoft.icon") return "ico";
+  return sub || "png";
+}
+
+async function addClipboardImageBytes(
+  bytes: Uint8Array,
+  mimeOrExt?: string
+): Promise<void> {
+  if (!bytes.length) {
+    showToast("Nessuna immagine valida negli appunti");
+    return;
+  }
+
+  const extHint = mimeOrExt?.includes("/")
+    ? extFromImageMime(mimeOrExt)
+    : mimeOrExt;
+
+  let info: FileInfo;
+  if (isTauriRuntime()) {
+    try {
+      info = await invoke<FileInfo>("save_clipboard_image", {
+        bytes: Array.from(bytes),
+        ext: extHint ?? null,
+      });
+    } catch (err) {
+      showToast(`Errore incolla immagine: ${String(err)}`);
+      return;
+    }
+  } else {
+    const ext = extHint || "png";
+    const name = `appunti-${Date.now()}.${ext}`;
+    info = {
+      path: name,
+      name,
+      stem: name.replace(/\.[^.]+$/, ""),
+      extension: ext,
+      detectedFormat: ext,
+      category: "image",
+      sizeBytes: bytes.byteLength,
+      parentDir: "",
+      exists: true,
+      previewDataUrl: null,
+      durationSecs: null,
+    };
+  }
+
+  const activePreset = findPresetById(state.activePresetId) ?? null;
+  let targetFormat = getDefaultTargetFormat(info.category, info.detectedFormat);
+  let itemPresetId: string | null = null;
+  let optionsOverride: Partial<AdvancedOptions> | undefined;
+
+  if (activePreset && activePreset.acceptCategories.includes(info.category)) {
+    targetFormat = activePreset.targetFormat;
+    itemPresetId = activePreset.id;
+  }
+
+  if (
+    state.options.outputMode === "same" &&
+    state.capabilities?.defaultClipboardOutputDir
+  ) {
+    optionsOverride = {
+      outputMode: "custom",
+      customOutputDir: state.capabilities.defaultClipboardOutputDir,
+    };
+  }
+
+  const item: QueueItem = {
+    id: uid(),
+    file: info,
+    targetFormat,
+    status: "ready",
+    progress: 0,
+    activePresetId: itemPresetId,
+    optionsOverride,
+    source: "clipboard",
+  };
+
+  state.queue.push(item);
+  state.selectedItemId = item.id;
+  renderApp();
+
+  const destHint = optionsOverride?.customOutputDir
+    ? ` · Output in ${optionsOverride.customOutputDir.split(/[\\/]/).filter(Boolean).pop() ?? "Download"}`
+    : "";
+  showToast(`Immagine incollata dagli appunti${destHint}`);
+}
+
+async function handlePasteEvent(ev: ClipboardEvent): Promise<void> {
+  if (state.presetModal || state.watchModal || state.imagePreviewModal) return;
+  const activeEl = document.activeElement as HTMLElement | null;
+  const isTyping =
+    activeEl &&
+    (activeEl.tagName === "INPUT" ||
+      activeEl.tagName === "TEXTAREA" ||
+      activeEl.tagName === "SELECT" ||
+      activeEl.isContentEditable);
+  if (isTyping) return;
+
+  const dt = ev.clipboardData;
+  if (!dt) return;
+
+  const imageItems: File[] = [];
+  for (const item of Array.from(dt.items)) {
+    if (item.kind === "file" && item.type.startsWith("image/")) {
+      const f = item.getAsFile();
+      if (f) imageItems.push(f);
+    }
+  }
+
+  if (imageItems.length > 0) {
+    ev.preventDefault();
+    for (const file of imageItems) {
+      const buf = await file.arrayBuffer();
+      await addClipboardImageBytes(new Uint8Array(buf), file.type || "image/png");
+    }
+    return;
+  }
+
+  const text = dt.getData("text/plain");
+  if (text) {
+    const paths = extractLocalPathsFromText(text);
+    if (paths.length > 0) {
+      ev.preventDefault();
+      await addFilePaths(paths, null, true);
+    }
+  }
+}
+
+async function pasteFromClipboardButton(): Promise<void> {
+  if (!navigator.clipboard) {
+    showToast("Usa Ctrl+V per incollare uno screenshot dagli appunti");
+    return;
+  }
+
+  try {
+    if (typeof navigator.clipboard.read === "function") {
+      const items = await navigator.clipboard.read();
+      let handled = false;
+      for (const clipItem of items) {
+        const imgType = clipItem.types.find((t) => t.startsWith("image/"));
+        if (imgType) {
+          const blob = await clipItem.getType(imgType);
+          const buf = await blob.arrayBuffer();
+          await addClipboardImageBytes(new Uint8Array(buf), imgType);
+          handled = true;
+        }
+      }
+      if (handled) return;
+    }
+
+    if (typeof navigator.clipboard.readText === "function") {
+      const text = await navigator.clipboard.readText();
+      const paths = extractLocalPathsFromText(text);
+      if (paths.length > 0) {
+        await addFilePaths(paths, null, true);
+        return;
+      }
+    }
+
+    showToast("Nessuna immagine negli appunti — fai uno screenshot e premi Ctrl+V");
+  } catch {
+    showToast("Premi Ctrl+V per incollare direttamente dagli appunti");
   }
 }
 
@@ -1536,6 +1852,7 @@ async function convertItems(targets: QueueItem[]): Promise<void> {
   renderApp();
 
   if (wasStopped) {
+    pendingAutoConvertIds.length = 0;
     showToast(
       okCount > 0
         ? `Conversione interrotta (${okCount} completati)`
@@ -1557,6 +1874,99 @@ async function convertItems(targets: QueueItem[]): Promise<void> {
     showToast(`Completati ${okCount} file · ${errCount} non supportati o in errore`);
   } else {
     showToast("Nessun file convertito — controlla i dettagli nella coda");
+  }
+
+  if (!wasStopped && pendingAutoConvertIds.length > 0) {
+    const queuedIds = pendingAutoConvertIds.splice(0, pendingAutoConvertIds.length);
+    const nextTargets = queuedIds
+      .map((id) => state.queue.find((q) => q.id === id && q.status === "ready"))
+      .filter((q): q is QueueItem => Boolean(q));
+    if (nextTargets.length > 0) {
+      queueMicrotask(() => {
+        void convertItems(nextTargets);
+      });
+    }
+  }
+}
+
+function enqueueAutoConvert(itemId: string): void {
+  const item = state.queue.find((q) => q.id === itemId && q.status === "ready");
+  if (!item) return;
+  if (!state.isConverting) {
+    void convertItems([item]);
+  } else if (!pendingAutoConvertIds.includes(itemId)) {
+    pendingAutoConvertIds.push(itemId);
+  }
+}
+
+function handleWatchFolderFile(ruleId: string, file: FileInfo): void {
+  const rule = state.watchFolders.find((r) => r.id === ruleId && r.enabled);
+  if (!rule) return;
+
+  if (rule.filterCategory !== "all" && file.category !== rule.filterCategory) {
+    return;
+  }
+
+  // Skip if same file path is already waiting/converting in queue
+  const alreadyActive = state.queue.some(
+    (q) =>
+      q.file.path === file.path &&
+      (q.status === "ready" || q.status === "queued" || q.status === "converting")
+  );
+  if (alreadyActive) return;
+
+  const preset = rule.presetId ? findPresetById(rule.presetId) ?? null : null;
+  let targetFormat = getDefaultTargetFormat(file.category, file.detectedFormat);
+  let itemPresetId: string | null = null;
+  const optionsOverride: Partial<AdvancedOptions> = {};
+
+  if (preset) {
+    if (!preset.acceptCategories.includes(file.category)) {
+      return;
+    }
+    targetFormat = preset.targetFormat;
+    itemPresetId = preset.id;
+    Object.assign(optionsOverride, preset.optionsPatch);
+  } else if (rule.targetFormat && rule.targetFormat !== "auto") {
+    const allowed = getTargetFormatsFor(file.category, file.detectedFormat);
+    if (allowed.some((f) => f.id === rule.targetFormat)) {
+      targetFormat = rule.targetFormat;
+    }
+  }
+
+  const outDir = getWatchRuleOutputDir(rule);
+  if (outDir) {
+    optionsOverride.outputMode = "custom";
+    optionsOverride.customOutputDir = outDir;
+  } else {
+    optionsOverride.outputMode = "same";
+  }
+
+  const item: QueueItem = {
+    id: uid(),
+    file,
+    targetFormat,
+    status: "ready",
+    progress: 0,
+    activePresetId: itemPresetId,
+    optionsOverride,
+    source: "watch",
+    watchRuleId: rule.id,
+  };
+
+  state.queue.push(item);
+  if (!state.selectedItemId) {
+    state.selectedItemId = item.id;
+  }
+  rule.processedCount += 1;
+  renderApp();
+
+  showToast(
+    `Watch Folder: ${file.name} → ${targetFormat.toUpperCase()}${rule.autoConvert ? " avviato" : " in coda"}`
+  );
+
+  if (rule.autoConvert) {
+    enqueueAutoConvert(item.id);
   }
 }
 
@@ -1704,6 +2114,13 @@ function renderSidebar(): string {
             <span>Cartella</span>
           </button>
         </div>
+        <button type="button" class="glass-paste-btn" data-action="paste-clipboard" title="Incolla screenshot, immagini o percorsi file dagli appunti (Ctrl+V)">
+          <span class="glass-paste-left">
+            ${ICONS.clipboard}
+            <span>Incolla appunti</span>
+          </span>
+          <kbd class="glass-kbd">Ctrl+V</kbd>
+        </button>
 
         <div class="sidebar-section">
           <div class="sidebar-section-head">
@@ -1786,6 +2203,120 @@ function renderSidebar(): string {
                             data-preset-id="${preset.id}"
                             title="Elimina preset"
                             aria-label="Elimina preset ${escapeHtml(preset.title)}"
+                          >${ICONS.trash}</button>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join("")
+          }
+        </div>
+
+        <div class="sidebar-section">
+          <div class="sidebar-section-head">
+            <p class="sidebar-label">Watch Folder${
+              state.watchFolders.some((w) => w.enabled)
+                ? ` <span class="watch-live-count">${state.watchFolders.filter((w) => w.enabled).length}</span>`
+                : ""
+            }</p>
+            <button
+              type="button"
+              class="sidebar-add-preset-btn"
+              data-action="open-watch-modal"
+              title="Aggiungi cartella osservata (Watch Folder)"
+              aria-label="Aggiungi cartella osservata"
+            >
+              ${ICONS.plus}
+            </button>
+          </div>
+          ${
+            state.watchFolders.length === 0
+              ? `
+                <button
+                  type="button"
+                  class="preset-create-empty-btn"
+                  data-action="open-watch-modal"
+                  title="Osserva una cartella e converti automaticamente i nuovi file"
+                >
+                  ${ICONS.watch}
+                  <span>Aggiungi Watch Folder</span>
+                </button>
+              `
+              : state.watchFolders
+                  .map((rule) => {
+                    const isDeleting = state.deletingWatchId === rule.id;
+                    const folderName =
+                      rule.folderPath.split(/[\\/]/).filter(Boolean).pop() ??
+                      rule.folderPath;
+                    const linkedPreset = rule.presetId
+                      ? findPresetById(rule.presetId)
+                      : null;
+                    const targetLabel = linkedPreset
+                      ? linkedPreset.badge
+                      : rule.targetFormat === "auto"
+                        ? "AUTO"
+                        : rule.targetFormat.toUpperCase();
+                    if (isDeleting) {
+                      return `
+                        <div class="preset-confirm-row" role="group" aria-label="Conferma eliminazione Watch Folder">
+                          <span class="preset-confirm-text" title="${escapeHtml(rule.folderPath)}">Rimuovere?</span>
+                          <div class="preset-confirm-actions">
+                            <button
+                              type="button"
+                              class="preset-confirm-btn danger"
+                              data-action="confirm-delete-watch"
+                              data-watch-id="${rule.id}"
+                            >Sì</button>
+                            <button
+                              type="button"
+                              class="preset-confirm-btn"
+                              data-action="cancel-delete-watch"
+                            >No</button>
+                          </div>
+                        </div>
+                      `;
+                    }
+                    return `
+                      <div class="preset-custom-row watch-nav-row ${rule.enabled ? "watch-active" : "watch-paused"}">
+                        <button
+                          type="button"
+                          class="preset-nav-item custom watch-nav-item"
+                          data-action="edit-watch"
+                          data-watch-id="${rule.id}"
+                          title="${escapeHtml(rule.folderPath)} · ${rule.enabled ? "Attiva" : "In pausa"}${rule.processedCount > 0 ? ` · ${rule.processedCount} elaborati` : ""}"
+                        >
+                          <span class="preset-nav-title-wrap">
+                            <span class="watch-dot ${rule.enabled ? "on" : "off"}"></span>
+                            <span class="preset-nav-title">${escapeHtml(folderName)}</span>
+                          </span>
+                          <span class="watch-badge-wrap">
+                            <span class="preset-mini-badge">${escapeHtml(targetLabel)}</span>
+                          </span>
+                        </button>
+                        <div class="preset-row-actions">
+                          <button
+                            type="button"
+                            class="preset-row-icon-btn"
+                            data-action="toggle-watch"
+                            data-watch-id="${rule.id}"
+                            title="${rule.enabled ? "Metti in pausa" : "Riattiva monitoraggio"}"
+                            aria-label="${rule.enabled ? "Metti in pausa" : "Riattiva"}"
+                          >${rule.enabled ? ICONS.pause : ICONS.play}</button>
+                          <button
+                            type="button"
+                            class="preset-row-icon-btn"
+                            data-action="edit-watch"
+                            data-watch-id="${rule.id}"
+                            title="Modifica Watch Folder"
+                            aria-label="Modifica Watch Folder"
+                          >${ICONS.edit}</button>
+                          <button
+                            type="button"
+                            class="preset-row-icon-btn danger"
+                            data-action="ask-delete-watch"
+                            data-watch-id="${rule.id}"
+                            title="Elimina Watch Folder"
+                            aria-label="Elimina Watch Folder"
                           >${ICONS.trash}</button>
                         </div>
                       </div>
@@ -2639,6 +3170,13 @@ function renderListItem(item: QueueItem): string {
         <div class="file-row-top">
           <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
           ${
+            item.source === "clipboard"
+              ? `<span class="item-source-pill clipboard" title="Incollato dagli appunti">${ICONS.clipboard}<span>Appunti</span></span>`
+              : item.source === "watch"
+                ? `<span class="item-source-pill watch" title="Aggiunto da Watch Folder">${ICONS.watch}<span>Watch</span></span>`
+                : ""
+          }
+          ${
             ovCount > 0
               ? `<button type="button" class="item-override-pill tabular" data-action="focus-item-options" data-item-id="${item.id}" data-stop-prop="true" title="Questo file ha ${ovCount} ${ovCount === 1 ? "opzione personalizzata" : "opzioni personalizzate"} — clicca per modificare">${ICONS.sliders}<span>${ovCount} pers.</span></button>`
               : ""
@@ -2756,6 +3294,13 @@ function renderPermuteTile(item: QueueItem): string {
         <div>
           <div class="permute-head">
             <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
+            ${
+              item.source === "clipboard"
+                ? `<span class="item-source-pill clipboard" title="Incollato dagli appunti">Appunti</span>`
+                : item.source === "watch"
+                  ? `<span class="item-source-pill watch" title="Aggiunto da Watch Folder">Watch</span>`
+                  : ""
+            }
             <div class="row-mini-actions" data-stop-prop="true">
               ${
                 canPreviewImage(item)
@@ -2964,6 +3509,10 @@ function renderMainPane(): string {
                 ${ICONS.folderPlus}
                 <span>Importa cartella</span>
               </button>
+              <button type="button" class="btn-fluent-secondary" data-action="paste-clipboard" data-stop-prop="true" title="Incolla screenshot o immagini dagli appunti (Ctrl+V)">
+                ${ICONS.clipboard}
+                <span>Incolla (Ctrl+V)</span>
+              </button>
             </div>
             <div class="empty-formats">PNG · JPG · WebP · HEIC · MP4 · MOV · MP3 · PDF · DOCX · JSON · CSV · ZIP</div>
           </div>
@@ -2971,7 +3520,7 @@ function renderMainPane(): string {
             : `
           <div class="drop-cue-bar" data-action="browse-files" role="button" tabindex="0">
             ${ICONS.upload}
-            <span>Trascina qui altri file o cartelle per aggiungerli alla coda</span>
+            <span>Trascina qui altri file, cartelle o incolla uno screenshot con Ctrl+V</span>
           </div>
 
           ${
@@ -3831,6 +4380,7 @@ function setupPresetModalDialog(): void {
 function renderApp(): void {
   persistPrefsIfChanged();
   persistCustomPresetsIfChanged();
+  persistWatchFoldersIfChanged();
   const root = document.getElementById("app");
   if (!root) return;
 
@@ -3937,6 +4487,39 @@ function setupEventListeners(): void {
       case "browse-folder":
         void browseFolderToImport();
         break;
+      case "paste-clipboard":
+        void pasteFromClipboardButton();
+        break;
+      case "open-watch-modal":
+        openWatchModal("create");
+        break;
+      case "edit-watch": {
+        const watchId = actionEl.dataset.watchId;
+        if (watchId) openWatchModal("edit", watchId);
+        break;
+      }
+      case "toggle-watch": {
+        const watchId = actionEl.dataset.watchId;
+        if (watchId) toggleWatchFolder(watchId);
+        break;
+      }
+      case "ask-delete-watch": {
+        const watchId = actionEl.dataset.watchId;
+        if (watchId) {
+          state.deletingWatchId = watchId;
+          renderApp();
+        }
+        break;
+      }
+      case "cancel-delete-watch":
+        state.deletingWatchId = null;
+        renderApp();
+        break;
+      case "confirm-delete-watch": {
+        const watchId = actionEl.dataset.watchId;
+        if (watchId) deleteWatchFolder(watchId);
+        break;
+      }
       case "pick-output-dir": {
         const scope =
           actionEl.dataset.scope === "item" ? "item" : "global";
@@ -4532,6 +5115,10 @@ function setupEventListeners(): void {
     }
   });
 
+  window.addEventListener("paste", (ev) => {
+    void handlePasteEvent(ev);
+  });
+
   window.addEventListener("dragover", (e) => {
     e.preventDefault();
     if (!isTauriRuntime() && !state.isDragging) {
@@ -4602,6 +5189,19 @@ async function setupTauriNativeHooks(): Promise<void> {
   } catch (err) {
     console.warn("Progress listener unavailable:", err);
   }
+
+  try {
+    await listen<{ ruleId: string; file: FileInfo }>(
+      "watch-folder-file",
+      (event) => {
+        handleWatchFolderFile(event.payload.ruleId, event.payload.file);
+      }
+    );
+  } catch (err) {
+    console.warn("Watch folder listener unavailable:", err);
+  }
+
+  void syncWatchFoldersToBackend();
 
   try {
     state.appVersion = await getVersion();
@@ -5280,9 +5880,499 @@ function setupImagePreviewModalDialog(): void {
   });
 }
 
+/* ==========================================================================
+   WATCH FOLDER EDITOR MODAL (<dialog>)
+   ========================================================================== */
+
+function getWatchModalElement(): HTMLDialogElement | null {
+  return document.getElementById("watch-modal") as HTMLDialogElement | null;
+}
+
+function getWatchFormatOptions(filterCategory: "all" | FileCategory): FormatOption[] {
+  if (filterCategory === "all") {
+    return FORMAT_CATALOG.filter((f) => f.popular);
+  }
+  return getTargetFormatsFor(filterCategory, "");
+}
+
+function openWatchModal(mode: "create" | "edit", ruleId?: string): void {
+  state.enginesOpen = false;
+  state.picker = null;
+  state.deletingWatchId = null;
+
+  let draft: WatchModalDraft;
+  let editingId: string | null = null;
+
+  if (mode === "edit" && ruleId) {
+    const existing = state.watchFolders.find((r) => r.id === ruleId);
+    if (!existing) return;
+    editingId = existing.id;
+    draft = {
+      folderPath: existing.folderPath,
+      enabled: existing.enabled,
+      recursive: existing.recursive,
+      filterCategory: existing.filterCategory,
+      presetId: existing.presetId,
+      targetFormat: existing.targetFormat,
+      outputMode: existing.outputMode,
+      customOutputDir: existing.customOutputDir,
+      autoConvert: existing.autoConvert,
+    };
+  } else {
+    draft = {
+      folderPath: "",
+      enabled: true,
+      recursive: false,
+      filterCategory: "image",
+      presetId: null,
+      targetFormat: "webp",
+      outputMode: "subfolder",
+      customOutputDir: "",
+      autoConvert: true,
+    };
+  }
+
+  state.watchModal = {
+    mode,
+    editingId,
+    draft,
+    confirmDelete: false,
+  };
+
+  const dialog = getWatchModalElement();
+  if (!dialog) return;
+  renderWatchModalContent();
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+}
+
+function closeWatchModal(): void {
+  const dialog = getWatchModalElement();
+  state.watchModal = null;
+  if (dialog && dialog.open) {
+    dialog.close();
+  }
+}
+
+function toggleWatchFolder(ruleId: string): void {
+  const rule = state.watchFolders.find((r) => r.id === ruleId);
+  if (!rule) return;
+  rule.enabled = !rule.enabled;
+  renderApp();
+  void syncWatchFoldersToBackend();
+  const folderName =
+    rule.folderPath.split(/[\\/]/).filter(Boolean).pop() ?? rule.folderPath;
+  showToast(
+    rule.enabled
+      ? `Watch Folder "${folderName}" attivata`
+      : `Watch Folder "${folderName}" in pausa`
+  );
+}
+
+function deleteWatchFolder(ruleId: string): void {
+  const idx = state.watchFolders.findIndex((r) => r.id === ruleId);
+  if (idx === -1) return;
+  const [removed] = state.watchFolders.splice(idx, 1);
+  state.deletingWatchId = null;
+  if (state.watchModal?.editingId === ruleId) {
+    closeWatchModal();
+  }
+  renderApp();
+  void syncWatchFoldersToBackend();
+  const folderName =
+    removed.folderPath.split(/[\\/]/).filter(Boolean).pop() ?? removed.folderPath;
+  showToast(`Watch Folder "${folderName}" rimossa`);
+}
+
+async function pickWatchFolderPath(
+  targetField: "folderPath" | "customOutputDir"
+): Promise<void> {
+  if (!state.watchModal) return;
+  if (!isTauriRuntime()) {
+    showToast("Selettore cartella disponibile nell'app desktop");
+    return;
+  }
+  try {
+    const selected = await openDialog({
+      multiple: false,
+      directory: true,
+      title:
+        targetField === "folderPath"
+          ? "Scegli cartella da osservare"
+          : "Scegli cartella di output",
+    });
+    if (typeof selected === "string" && selected.length > 0 && state.watchModal) {
+      state.watchModal.draft[targetField] = selected;
+      renderWatchModalContent();
+    }
+  } catch (err) {
+    showToast(`Errore selezione cartella: ${String(err)}`);
+  }
+}
+
+function saveWatchFromModal(): void {
+  const modal = state.watchModal;
+  if (!modal) return;
+  const d = modal.draft;
+  const folderPath = d.folderPath.trim();
+  if (!folderPath) {
+    showToast("Seleziona una cartella da osservare");
+    return;
+  }
+  if (d.outputMode === "custom" && !d.customOutputDir.trim()) {
+    showToast("Seleziona una cartella di output personalizzata");
+    return;
+  }
+
+  if (modal.mode === "edit" && modal.editingId) {
+    const existing = state.watchFolders.find((r) => r.id === modal.editingId);
+    if (existing) {
+      existing.folderPath = folderPath;
+      existing.enabled = d.enabled;
+      existing.recursive = d.recursive;
+      existing.filterCategory = d.filterCategory;
+      existing.presetId = d.presetId;
+      existing.targetFormat = d.targetFormat;
+      existing.outputMode = d.outputMode;
+      existing.customOutputDir = d.customOutputDir.trim();
+      existing.autoConvert = d.autoConvert;
+    }
+  } else {
+    state.watchFolders.push({
+      id: `watch-${uid()}`,
+      folderPath,
+      enabled: d.enabled,
+      recursive: d.recursive,
+      filterCategory: d.filterCategory,
+      presetId: d.presetId,
+      targetFormat: d.targetFormat,
+      outputMode: d.outputMode,
+      customOutputDir: d.customOutputDir.trim(),
+      autoConvert: d.autoConvert,
+      processedCount: 0,
+    });
+  }
+
+  const isEdit = modal.mode === "edit";
+  closeWatchModal();
+  renderApp();
+  void syncWatchFoldersToBackend();
+  showToast(isEdit ? "Watch Folder aggiornata" : "Watch Folder attivata");
+}
+
+function renderWatchModalContent(): void {
+  const dialog = getWatchModalElement();
+  const modal = state.watchModal;
+  if (!dialog || !modal) return;
+  const d = modal.draft;
+  const isEdit = modal.mode === "edit";
+
+  const allPresets = [...state.customPresets, ...QUICK_PRESETS];
+  const compatiblePresets =
+    d.filterCategory === "all"
+      ? allPresets
+      : allPresets.filter((p) => p.acceptCategories.includes(d.filterCategory as FileCategory));
+
+  const formatOptions = getWatchFormatOptions(d.filterCategory);
+
+  dialog.innerHTML = `
+    <form class="preset-modal-form" method="dialog" novalidate>
+      <header class="preset-modal-head">
+        <div>
+          <h2 class="preset-modal-title" id="watch-modal-title">
+            ${isEdit ? "Modifica Watch Folder" : "Nuova Watch Folder"}
+          </h2>
+          <p class="preset-modal-sub">
+            Monitora una cartella locale: solo i file nuovi aggiunti da ora in poi verranno elaborati.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="mini-icon-btn"
+          data-wm-action="close"
+          aria-label="Chiudi finestra"
+          title="Chiudi (Esc)"
+        >${ICONS.x}</button>
+      </header>
+
+      <div class="preset-modal-body">
+        <div class="pm-field">
+          <label class="pm-label" for="watch-folder-path">Cartella da osservare</label>
+          <div class="wm-path-row">
+            <input
+              id="watch-folder-path"
+              type="text"
+              class="pm-input"
+              placeholder="Es. C:\\Users\\...\\Desktop\\DaConvertire"
+              value="${escapeHtml(d.folderPath)}"
+              data-wm-input="folderPath"
+              required
+            />
+            <button type="button" class="btn-fluent-secondary" data-wm-action="pick-folder">
+              ${ICONS.folder}
+              <span>Sfoglia</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="pm-row-2">
+          <div class="pm-field">
+            <label class="pm-label" for="watch-filter-cat">Tipo di file</label>
+            <select id="watch-filter-cat" class="adv-select" data-wm-select="filterCategory">
+              <option value="all" ${d.filterCategory === "all" ? "selected" : ""}>Tutti i file supportati</option>
+              ${PRESET_CATEGORIES.map(
+                (cat) =>
+                  `<option value="${cat}" ${d.filterCategory === cat ? "selected" : ""}>${escapeHtml(CATEGORY_META[cat].label)}</option>`
+              ).join("")}
+            </select>
+          </div>
+
+          <div class="pm-field">
+            <label class="pm-label" for="watch-preset-select">Preset (opzionale)</label>
+            <select id="watch-preset-select" class="adv-select" data-wm-select="presetId">
+              <option value="" ${!d.presetId ? "selected" : ""}>Nessuno (scegli formato)</option>
+              ${compatiblePresets
+                .map(
+                  (p) =>
+                    `<option value="${escapeHtml(p.id)}" ${d.presetId === p.id ? "selected" : ""}>${escapeHtml(p.title)} (${escapeHtml(p.badge)})</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+        </div>
+
+        ${
+          !d.presetId
+            ? `
+          <div class="pm-field">
+            <label class="pm-label" for="watch-target-fmt">Formato di destinazione</label>
+            <select id="watch-target-fmt" class="adv-select" data-wm-select="targetFormat">
+              <option value="auto" ${d.targetFormat === "auto" ? "selected" : ""}>Automatico (consigliato per tipo file)</option>
+              ${formatOptions
+                .map(
+                  (f) =>
+                    `<option value="${escapeHtml(f.id)}" ${d.targetFormat === f.id ? "selected" : ""}>${escapeHtml(f.label)} — ${escapeHtml(f.description)}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+        `
+            : ""
+        }
+
+        <div class="pm-field">
+          <label class="pm-label" for="watch-output-mode">Destinazione file convertiti</label>
+          <select id="watch-output-mode" class="adv-select" data-wm-select="outputMode">
+            <option value="subfolder" ${d.outputMode === "subfolder" ? "selected" : ""}>Sottocartella /converted (consigliato)</option>
+            <option value="same" ${d.outputMode === "same" ? "selected" : ""}>Stessa cartella (anti-loop attivo)</option>
+            <option value="custom" ${d.outputMode === "custom" ? "selected" : ""}>Cartella personalizzata…</option>
+          </select>
+        </div>
+
+        ${
+          d.outputMode === "custom"
+            ? `
+          <div class="pm-field">
+            <label class="pm-label" for="watch-custom-out">Cartella di output</label>
+            <div class="wm-path-row">
+              <input
+                id="watch-custom-out"
+                type="text"
+                class="pm-input"
+                placeholder="Scegli dove salvare i file convertiti"
+                value="${escapeHtml(d.customOutputDir)}"
+                data-wm-input="customOutputDir"
+              />
+              <button type="button" class="btn-fluent-secondary" data-wm-action="pick-output">
+                ${ICONS.folder}
+                <span>Sfoglia</span>
+              </button>
+            </div>
+          </div>
+        `
+            : ""
+        }
+
+        <div class="pm-checks-stack">
+          <label class="adv-checkbox-label">
+            <input type="checkbox" ${d.autoConvert ? "checked" : ""} data-wm-check="autoConvert" />
+            <span>Converti automaticamente appena arriva un nuovo file</span>
+          </label>
+          <label class="adv-checkbox-label">
+            <input type="checkbox" ${d.recursive ? "checked" : ""} data-wm-check="recursive" />
+            <span>Includi sottocartelle</span>
+          </label>
+          <label class="adv-checkbox-label">
+            <input type="checkbox" ${d.enabled ? "checked" : ""} data-wm-check="enabled" />
+            <span>Monitoraggio attivo subito</span>
+          </label>
+        </div>
+      </div>
+
+      <footer class="preset-modal-foot">
+        <div class="pm-foot-left">
+          ${
+            isEdit && modal.editingId
+              ? modal.confirmDelete
+                ? `
+                  <span class="pm-delete-confirm-label">Rimuovere questa Watch Folder?</span>
+                  <button type="button" class="btn-modal-danger" data-wm-action="confirm-delete">Sì, rimuovi</button>
+                  <button type="button" class="btn-modal-ghost" data-wm-action="cancel-delete">Annulla</button>
+                `
+                : `
+                  <button type="button" class="btn-modal-danger-ghost" data-wm-action="ask-delete">
+                    ${ICONS.trash}
+                    <span>Rimuovi</span>
+                  </button>
+                `
+              : ""
+          }
+        </div>
+        <div class="pm-foot-right">
+          <button type="button" class="btn-modal-ghost" data-wm-action="close">Annulla</button>
+          <button type="submit" class="btn-fluent-primary">
+            ${ICONS.check}
+            <span>${isEdit ? "Salva modifiche" : "Attiva Watch Folder"}</span>
+          </button>
+        </div>
+      </footer>
+    </form>
+  `;
+}
+
+function setupWatchModalDialog(): void {
+  if (getWatchModalElement()) return;
+
+  const dialog = document.createElement("dialog");
+  dialog.id = "watch-modal";
+  dialog.className = "preset-modal watch-modal";
+  dialog.setAttribute("closedby", "any");
+  dialog.setAttribute("aria-labelledby", "watch-modal-title");
+  document.body.appendChild(dialog);
+
+  dialog.addEventListener("close", () => {
+    dialog.returnValue = "";
+    state.watchModal = null;
+  });
+
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutside = (ev: PointerEvent): boolean => {
+      const r = dialog.getBoundingClientRect();
+      return (
+        ev.clientX < r.left ||
+        ev.clientX > r.right ||
+        ev.clientY < r.top ||
+        ev.clientY > r.bottom
+      );
+    };
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (ev) => {
+      pressedOutside = isOutside(ev);
+    });
+    dialog.addEventListener("pointerup", (ev) => {
+      if (pressedOutside && isOutside(ev)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    });
+  }
+
+  dialog.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    saveWatchFromModal();
+  });
+
+  dialog.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target || !state.watchModal) return;
+    const actionEl = target.closest<HTMLElement>("[data-wm-action]");
+    if (!actionEl) return;
+    const act = actionEl.dataset.wmAction;
+    if (act === "close") {
+      closeWatchModal();
+    } else if (act === "pick-folder") {
+      void pickWatchFolderPath("folderPath");
+    } else if (act === "pick-output") {
+      void pickWatchFolderPath("customOutputDir");
+    } else if (act === "ask-delete") {
+      state.watchModal.confirmDelete = true;
+      renderWatchModalContent();
+    } else if (act === "cancel-delete") {
+      state.watchModal.confirmDelete = false;
+      renderWatchModalContent();
+    } else if (act === "confirm-delete" && state.watchModal.editingId) {
+      deleteWatchFolder(state.watchModal.editingId);
+    }
+  });
+
+  dialog.addEventListener("input", (ev) => {
+    const target = ev.target as HTMLInputElement | null;
+    if (!target || !state.watchModal) return;
+    const key = target.dataset.wmInput;
+    if (key === "folderPath") {
+      state.watchModal.draft.folderPath = target.value;
+    } else if (key === "customOutputDir") {
+      state.watchModal.draft.customOutputDir = target.value;
+    }
+  });
+
+  dialog.addEventListener("change", (ev) => {
+    const target = ev.target as HTMLInputElement | HTMLSelectElement | null;
+    if (!target || !state.watchModal) return;
+    const d = state.watchModal.draft;
+
+    const sel = target.dataset.wmSelect;
+    if (sel === "filterCategory") {
+      const nextCat = target.value as "all" | FileCategory;
+      d.filterCategory = nextCat;
+      if (d.presetId) {
+        const p = findPresetById(d.presetId);
+        if (
+          p &&
+          nextCat !== "all" &&
+          !p.acceptCategories.includes(nextCat)
+        ) {
+          d.presetId = null;
+        }
+      }
+      if (nextCat !== "all" && d.targetFormat !== "auto") {
+        const opts = getTargetFormatsFor(nextCat, "");
+        if (!opts.some((f) => f.id === d.targetFormat)) {
+          d.targetFormat = opts[0]?.id ?? "auto";
+        }
+      }
+      renderWatchModalContent();
+      return;
+    }
+    if (sel === "presetId") {
+      d.presetId = target.value || null;
+      renderWatchModalContent();
+      return;
+    }
+    if (sel === "targetFormat") {
+      d.targetFormat = target.value;
+      return;
+    }
+    if (sel === "outputMode") {
+      d.outputMode = target.value as WatchOutputMode;
+      renderWatchModalContent();
+      return;
+    }
+
+    const chk = target.dataset.wmCheck;
+    if (chk && target instanceof HTMLInputElement) {
+      if (chk === "autoConvert") d.autoConvert = target.checked;
+      if (chk === "recursive") d.recursive = target.checked;
+      if (chk === "enabled") d.enabled = target.checked;
+    }
+  });
+}
+
 window.addEventListener("DOMContentLoaded", () => {
   renderApp();
   setupPresetModalDialog();
+  setupWatchModalDialog();
   setupImagePreviewModalDialog();
   setupEventListeners();
   setupInstantTooltip();
