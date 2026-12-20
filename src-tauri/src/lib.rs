@@ -1,3 +1,5 @@
+mod converter;
+
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::Read;
@@ -180,22 +182,21 @@ fn encode_base64(input: &[u8]) -> String {
 }
 
 fn build_inline_preview(path: &Path, fmt: &str, size_bytes: u64) -> Option<String> {
-    if size_bytes == 0 || size_bytes > MAX_INLINE_PREVIEW_BYTES {
+    if size_bytes == 0 {
         return None;
     }
-    let mime = match fmt {
-        "png" => "image/png",
-        "jpg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        "ico" => "image/x-icon",
-        "avif" => "image/avif",
-        _ => return None,
-    };
-    let bytes = fs::read(path).ok()?;
-    Some(format!("data:{};base64,{}", mime, encode_base64(&bytes)))
+    if fmt == "svg" && size_bytes <= MAX_INLINE_PREVIEW_BYTES {
+        let bytes = fs::read(path).ok()?;
+        return Some(format!("data:image/svg+xml;base64,{}", encode_base64(&bytes)));
+    }
+    if let Some(thumb_jpg) = converter::images::generate_thumbnail_bytes(path, fmt, size_bytes) {
+        return Some(format!("data:image/jpeg;base64,{}", encode_base64(&thumb_jpg)));
+    }
+    if size_bytes <= MAX_INLINE_PREVIEW_BYTES && fmt == "avif" {
+        let bytes = fs::read(path).ok()?;
+        return Some(format!("data:image/avif;base64,{}", encode_base64(&bytes)));
+    }
+    None
 }
 
 fn inspect_single_file(path: &Path) -> FileInfo {
@@ -475,6 +476,15 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn convert_file(
+    req: converter::ConvertRequest,
+) -> Result<converter::ConvertResult, String> {
+    tauri::async_runtime::spawn_blocking(move || converter::execute_conversion(&req))
+        .await
+        .map_err(|e| format!("Errore thread di conversione: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -483,7 +493,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             inspect_files,
             get_system_capabilities,
-            reveal_in_folder
+            reveal_in_folder,
+            convert_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

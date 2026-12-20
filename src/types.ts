@@ -73,6 +73,15 @@ export interface AdvancedOptions {
   pdfCompression: "none" | "balanced" | "strong";
 }
 
+export interface ConvertResult {
+  outputPath: string;
+  inputBytes: number;
+  outputBytes: number;
+  elapsedMs: number;
+  skipped: boolean;
+  engineUsed: string;
+}
+
 export interface QueueItem {
   id: string;
   file: FileInfo;
@@ -82,6 +91,9 @@ export interface QueueItem {
   activePresetId: string | null;
   errorMessage?: string;
   outputPath?: string;
+  outputBytes?: number;
+  elapsedMs?: number;
+  skipped?: boolean;
 }
 
 export interface EngineStatus {

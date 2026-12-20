@@ -14,6 +14,7 @@ import {
 import { ICONS, getCategoryIcon } from "./icons";
 import type {
   AdvancedOptions,
+  ConvertResult,
   FileCategory,
   FileInfo,
   FormatOption,
@@ -45,7 +46,7 @@ interface AppState {
   picker: PickerContext;
   pickerQuery: string;
   pickerHighlightIndex: number;
-  planOpen: boolean;
+  isConverting: boolean;
   isDragging: boolean;
 }
 
@@ -77,7 +78,7 @@ const state: AppState = {
   picker: null,
   pickerQuery: "",
   pickerHighlightIndex: 0,
-  planOpen: false,
+  isConverting: false,
   isDragging: false,
 };
 
@@ -242,7 +243,6 @@ async function addFilePaths(
     state.selectedItemId = state.queue[0]?.id ?? null;
   }
 
-  state.planOpen = false;
   renderApp();
 
   if (added > 0 && skipped > 0) {
@@ -345,8 +345,10 @@ async function applyPreset(presetId: string): Promise<void> {
     for (const item of compatible) {
       item.targetFormat = preset.targetFormat;
       item.activePresetId = preset.id;
+      item.status = "ready";
+      item.progress = 0;
+      item.errorMessage = undefined;
     }
-    state.planOpen = false;
     renderApp();
     showToast(`Preset "${preset.title}" applicato a ${compatible.length} file`);
   } else {
@@ -408,6 +410,9 @@ function selectPickerFormat(formatId: string): void {
     if (item) {
       item.targetFormat = formatId;
       item.activePresetId = null;
+      item.status = "ready";
+      item.progress = 0;
+      item.errorMessage = undefined;
     }
   } else {
     let updated = 0;
@@ -419,6 +424,9 @@ function selectPickerFormat(formatId: string): void {
       if (valid.some((f) => f.id === formatId)) {
         item.targetFormat = formatId;
         item.activePresetId = null;
+        item.status = "ready";
+        item.progress = 0;
+        item.errorMessage = undefined;
         updated++;
       }
     }
@@ -426,22 +434,130 @@ function selectPickerFormat(formatId: string): void {
   }
   state.picker = null;
   state.pickerQuery = "";
-  state.planOpen = false;
   renderApp();
 }
 
-function buildOutputPreviewPath(item: QueueItem): string {
-  const dir =
-    state.options.outputMode === "custom" && state.options.customOutputDir
-      ? state.options.customOutputDir
-      : item.file.parentDir || ".";
-  const sep = dir.includes("\\") ? "\\" : "/";
-  const suffix =
-    state.options.overwritePolicy === "suffix"
-      ? state.options.filenameSuffix
-      : "";
-  const cleanDir = dir.endsWith(sep) ? dir.slice(0, -1) : dir;
-  return `${cleanDir}${sep}${item.file.stem}${suffix}.${item.targetFormat}`;
+async function runQueueConversion(): Promise<void> {
+  if (state.isConverting || state.queue.length === 0) return;
+
+  if (!isTauriRuntime()) {
+    showToast("La conversione locale richiede l'app desktop Tauri");
+    return;
+  }
+
+  let targets = state.queue.filter((item) => item.status !== "done");
+  if (targets.length === 0) {
+    // Re-convert all items if all were already completed
+    targets = [...state.queue];
+  }
+
+  state.isConverting = true;
+  for (const item of targets) {
+    item.status = "queued";
+    item.progress = 8;
+    item.errorMessage = undefined;
+    item.skipped = false;
+  }
+  renderApp();
+
+  let okCount = 0;
+  let errCount = 0;
+
+  for (const item of targets) {
+    item.status = "converting";
+    item.progress = 42;
+    renderApp();
+
+    try {
+      const result = await invoke<ConvertResult>("convert_file", {
+        req: {
+          inputPath: item.file.path,
+          sourceFormat: item.file.detectedFormat || item.file.extension,
+          targetFormat: item.targetFormat,
+          category: item.file.category,
+          options: {
+            outputMode: state.options.outputMode,
+            customOutputDir: state.options.customOutputDir,
+            overwritePolicy: state.options.overwritePolicy,
+            filenameSuffix: state.options.filenameSuffix,
+            imageQuality: state.options.imageQuality,
+            imageResizeMode: state.options.imageResizeMode,
+            imageMaxWidth: state.options.imageMaxWidth,
+            imageScalePercent: state.options.imageScalePercent,
+            stripMetadata: state.options.stripMetadata,
+            jpgBackground: state.options.jpgBackground,
+            dataPrettyPrint: state.options.dataPrettyPrint,
+            csvDelimiter: state.options.csvDelimiter,
+          },
+        },
+      });
+
+      item.status = "done";
+      item.progress = 100;
+      item.outputPath = result.outputPath;
+      item.outputBytes = result.outputBytes;
+      item.elapsedMs = result.elapsedMs;
+      item.skipped = result.skipped;
+      okCount++;
+    } catch (err) {
+      item.status = "error";
+      item.progress = 100;
+      item.errorMessage = String(err);
+      errCount++;
+    }
+    renderApp();
+  }
+
+  state.isConverting = false;
+  renderApp();
+
+  if (errCount === 0) {
+    showToast(
+      okCount === 1
+        ? "File convertito con successo"
+        : `Convertiti ${okCount} file con successo`
+    );
+  } else if (okCount > 0) {
+    showToast(`Completati ${okCount} file · ${errCount} non supportati o in errore`);
+  } else {
+    showToast("Nessun file convertito — controlla i dettagli nella coda");
+  }
+}
+
+function formatSizeDelta(inputBytes: number, outputBytes: number): string {
+  if (inputBytes <= 0 || outputBytes <= 0) return formatBytes(outputBytes);
+  const diffPct = Math.round(((outputBytes - inputBytes) / inputBytes) * 100);
+  const sign = diffPct > 0 ? "+" : "";
+  return `${formatBytes(outputBytes)} (${sign}${diffPct}%)`;
+}
+
+function renderStatusMeta(item: QueueItem): {
+  label: string;
+  cls: string;
+  barCls: string;
+  barWidth: number;
+} {
+  switch (item.status) {
+    case "queued":
+      return { label: "In coda", cls: "muted", barCls: "", barWidth: 10 };
+    case "converting":
+      return { label: "Conversione…", cls: "", barCls: "", barWidth: 55 };
+    case "done":
+      return {
+        label: item.skipped
+          ? "Saltato"
+          : item.elapsedMs !== undefined
+            ? `Completato · ${item.elapsedMs} ms`
+            : "Completato",
+        cls: "ok",
+        barCls: "ok",
+        barWidth: 100,
+      };
+    case "error":
+      return { label: "Errore", cls: "err", barCls: "err", barWidth: 100 };
+    default:
+      return { label: "Pronto", cls: "muted", barCls: "", barWidth: 0 };
+  }
 }
 
 /* ==========================================================================
@@ -707,6 +823,8 @@ function renderListItem(item: QueueItem): string {
     item.file.category,
     state.options
   );
+  const st = renderStatusMeta(item);
+  const openTargetPath = item.status === "done" && item.outputPath ? item.outputPath : item.file.path;
 
   return `
     <article
@@ -719,15 +837,23 @@ function renderListItem(item: QueueItem): string {
       <div class="file-row-body">
         <div class="file-row-top">
           <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
-          <span class="file-status-text tabular">${item.progress > 0 ? `${item.progress}%` : "Pronto"}</span>
+          <span class="file-status-text ${st.cls} tabular">${escapeHtml(st.label)}</span>
         </div>
         <div class="file-progress-track">
-          <div class="file-progress-fill" style="width: ${item.progress > 0 ? item.progress : 0}%"></div>
+          <div class="file-progress-fill ${st.barCls}" style="width: ${st.barWidth}%"></div>
         </div>
-        <div class="file-row-bottom tabular">
-          <span>${formatBytes(item.file.sizeBytes)}</span>
-          <span class="file-row-pipeline" title="${escapeHtml(pipelineSummary)}">${escapeHtml(pipelineSummary)}</span>
-        </div>
+        ${
+          item.status === "error" && item.errorMessage
+            ? `<div class="file-error-line" title="${escapeHtml(item.errorMessage)}">${escapeHtml(item.errorMessage)}</div>`
+            : `<div class="file-row-bottom tabular">
+                <span>${
+                  item.status === "done" && item.outputBytes !== undefined
+                    ? `${formatBytes(item.file.sizeBytes)} → <span class="file-saved-pill">${formatSizeDelta(item.file.sizeBytes, item.outputBytes)}</span>`
+                    : formatBytes(item.file.sizeBytes)
+                }</span>
+                <span class="file-row-pipeline" title="${escapeHtml(item.outputPath ?? pipelineSummary)}">${escapeHtml(pipelineSummary)}</span>
+              </div>`
+        }
       </div>
 
       <div class="file-row-right" data-stop-prop="true">
@@ -738,6 +864,7 @@ function renderListItem(item: QueueItem): string {
           data-action="open-item-picker"
           data-item-id="${item.id}"
           title="Scegli formato di destinazione"
+          ${state.isConverting ? "disabled" : ""}
         >
           <span>${escapeHtml(item.targetFormat.toUpperCase())}</span>
           ${ICONS.chevronDown}
@@ -748,11 +875,11 @@ function renderListItem(item: QueueItem): string {
             ${ICONS.sliders}
           </button>
           ${
-            item.file.parentDir
-              ? `<button type="button" class="mini-icon-btn" data-action="reveal-file" data-path="${escapeHtml(item.file.path)}" title="Mostra nella cartella">${ICONS.external}</button>`
+            openTargetPath
+              ? `<button type="button" class="mini-icon-btn" data-action="reveal-file" data-path="${escapeHtml(openTargetPath)}" title="${item.status === "done" ? "Mostra file convertito nella cartella" : "Mostra originale nella cartella"}">${ICONS.external}</button>`
               : ""
           }
-          <button type="button" class="mini-icon-btn danger" data-action="remove-item" data-item-id="${item.id}" title="Rimuovi">
+          <button type="button" class="mini-icon-btn danger" data-action="remove-item" data-item-id="${item.id}" title="Rimuovi" ${state.isConverting ? "disabled" : ""}>
             ${ICONS.x}
           </button>
         </div>
@@ -770,6 +897,8 @@ function renderPermuteTile(item: QueueItem): string {
     item.file.category,
     state.options
   );
+  const st = renderStatusMeta(item);
+  const openTargetPath = item.status === "done" && item.outputPath ? item.outputPath : item.file.path;
 
   return `
     <article
@@ -783,30 +912,51 @@ function renderPermuteTile(item: QueueItem): string {
         <div>
           <div class="permute-head">
             <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
-            <button type="button" class="mini-icon-btn danger" data-action="remove-item" data-item-id="${item.id}" data-stop-prop="true" title="Rimuovi">
+            <button type="button" class="mini-icon-btn danger" data-action="remove-item" data-item-id="${item.id}" data-stop-prop="true" title="Rimuovi" ${state.isConverting ? "disabled" : ""}>
               ${ICONS.x}
             </button>
           </div>
           <div class="file-row-bottom tabular" style="margin-top: 3px;">
             <span>${formatBytes(item.file.sizeBytes)} · ${escapeHtml(CATEGORY_META[item.file.category].shortLabel)}</span>
+            <span class="file-status-text ${st.cls}">${escapeHtml(st.label)}</span>
           </div>
         </div>
 
-        <div class="file-row-pipeline" style="font-size: 11px; color: var(--text-secondary);" title="${escapeHtml(pipelineSummary)}">
-          ${escapeHtml(pipelineSummary)}
+        <div class="file-progress-track">
+          <div class="file-progress-fill ${st.barCls}" style="width: ${st.barWidth}%"></div>
         </div>
+
+        ${
+          item.status === "error" && item.errorMessage
+            ? `<div class="file-error-line" title="${escapeHtml(item.errorMessage)}">${escapeHtml(item.errorMessage)}</div>`
+            : `<div class="file-row-pipeline" style="font-size: 11px; color: var(--text-secondary);" title="${escapeHtml(pipelineSummary)}">
+                ${
+                  item.status === "done" && item.outputBytes !== undefined
+                    ? `<span class="file-saved-pill">${formatSizeDelta(item.file.sizeBytes, item.outputBytes)}</span>`
+                    : escapeHtml(pipelineSummary)
+                }
+              </div>`
+        }
 
         <div class="permute-foot" data-stop-prop="true">
           <span class="src-ext-label">${escapeHtml(srcLabel)} →</span>
-          <button
-            type="button"
-            class="target-select-btn"
-            data-action="open-item-picker"
-            data-item-id="${item.id}"
-          >
-            <span>${escapeHtml(item.targetFormat.toUpperCase())}</span>
-            ${ICONS.chevronDown}
-          </button>
+          <div style="display: flex; align-items: center; gap: 6px;">
+            ${
+              item.status === "done" && openTargetPath
+                ? `<button type="button" class="mini-icon-btn" data-action="reveal-file" data-path="${escapeHtml(openTargetPath)}" title="Mostra file convertito">${ICONS.external}</button>`
+                : ""
+            }
+            <button
+              type="button"
+              class="target-select-btn"
+              data-action="open-item-picker"
+              data-item-id="${item.id}"
+              ${state.isConverting ? "disabled" : ""}
+            >
+              <span>${escapeHtml(item.targetFormat.toUpperCase())}</span>
+              ${ICONS.chevronDown}
+            </button>
+          </div>
         </div>
       </div>
     </article>
@@ -913,32 +1063,6 @@ function renderMainPane(): string {
         }
       </div>
 
-      ${
-        state.planOpen
-          ? `
-        <div class="plan-strip">
-          <div class="plan-strip-head">
-            <span>Piano di conversione pronto (${count} file)</span>
-            <button type="button" class="mini-icon-btn" data-action="close-plan">${ICONS.x}</button>
-          </div>
-          <p class="plan-strip-note">
-            La coda e i parametri sono pronti. Nello <strong>Step 3</strong> colleghiamo il motore Rust (Immagini + Dati) e nello <strong>Step 4</strong> FFmpeg (Video + Audio) per convertire i file su disco.
-          </p>
-          ${state.queue
-            .map(
-              (item) => `
-            <div class="plan-item">
-              <span class="plan-item-path" title="${escapeHtml(buildOutputPreviewPath(item))}">${escapeHtml(buildOutputPreviewPath(item))}</span>
-              <span class="plan-item-route">${escapeHtml(item.file.detectedFormat.toUpperCase())} → ${escapeHtml(item.targetFormat.toUpperCase())}</span>
-            </div>
-          `
-            )
-            .join("")}
-        </div>
-      `
-          : ""
-      }
-
       <footer class="pane-footer">
         <span class="footer-summary tabular" title="${escapeHtml(outSummary)}">
           ${count} file · ${formatBytes(totalBytes)} · Output: <strong>${escapeHtml(outSummary)}</strong>
@@ -947,10 +1071,18 @@ function renderMainPane(): string {
           type="button"
           class="btn-fluent-primary"
           data-action="start-conversion"
-          ${count === 0 ? "disabled" : ""}
+          ${count === 0 || state.isConverting ? "disabled" : ""}
         >
           ${ICONS.bolt}
-          <span>${count === 0 ? "Converti" : count === 1 ? "Converti 1 file" : `Converti ${count} file`}</span>
+          <span>${
+            state.isConverting
+              ? "Conversione in corso…"
+              : count === 0
+                ? "Converti"
+                : count === 1
+                  ? "Converti 1 file"
+                  : `Converti ${count} file`
+          }</span>
         </button>
       </footer>
     </main>
@@ -1206,23 +1338,23 @@ function setupEventListeners(): void {
       }
       case "remove-item": {
         const itemId = actionEl.dataset.itemId;
-        if (itemId) {
+        if (itemId && !state.isConverting) {
           state.queue = state.queue.filter((q) => q.id !== itemId);
           if (state.selectedItemId === itemId) {
             state.selectedItemId = state.queue[0]?.id ?? null;
           }
-          if (state.queue.length === 0) state.planOpen = false;
           renderApp();
         }
         break;
       }
       case "clear-queue":
-        state.queue = [];
-        state.selectedItemId = null;
-        state.activePresetId = null;
-        state.planOpen = false;
-        renderApp();
-        showToast("Coda svuotata");
+        if (!state.isConverting) {
+          state.queue = [];
+          state.selectedItemId = null;
+          state.activePresetId = null;
+          renderApp();
+          showToast("Coda svuotata");
+        }
         break;
       case "reveal-file": {
         const path = actionEl.dataset.path;
@@ -1307,14 +1439,7 @@ function setupEventListeners(): void {
         showToast("Opzioni ripristinate");
         break;
       case "start-conversion":
-        if (state.queue.length > 0) {
-          state.planOpen = !state.planOpen;
-          renderApp();
-        }
-        break;
-      case "close-plan":
-        state.planOpen = false;
-        renderApp();
+        void runQueueConversion();
         break;
     }
   });
@@ -1416,10 +1541,7 @@ function setupEventListeners(): void {
     }
 
     if (ev.key === "Escape") {
-      if (state.planOpen) {
-        state.planOpen = false;
-        renderApp();
-      } else if (state.enginesOpen) {
+      if (state.enginesOpen) {
         state.enginesOpen = false;
         renderApp();
       } else if (state.advancedOpen) {

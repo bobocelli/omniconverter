@@ -1119,6 +1119,18 @@ svg {
   flex-shrink: 0;
 }
 
+.file-status-text.ok {
+  color: var(--ok);
+}
+
+.file-status-text.err {
+  color: var(--danger);
+}
+
+.file-status-text.muted {
+  color: var(--text-muted);
+}
+
 .file-progress-track {
   height: 5px;
   width: 100%;
@@ -1131,7 +1143,30 @@ svg {
   height: 100%;
   border-radius: 99px;
   background: var(--fluent);
-  transition: width 200ms var(--ease);
+  transition: width 200ms var(--ease), background 200ms ease;
+}
+
+.file-progress-fill.ok {
+  background: var(--ok);
+}
+
+.file-progress-fill.err {
+  background: var(--danger);
+}
+
+.file-error-line {
+  font-size: 11px;
+  color: var(--danger);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-saved-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ok);
 }
 
 .file-row-bottom {
