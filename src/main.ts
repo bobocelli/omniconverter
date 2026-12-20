@@ -683,9 +683,19 @@ function renderAdvancedPanel(): string {
       )
     : "Nessun file selezionato";
 
+  const targetFmt = focusItem?.targetFormat?.toLowerCase() ?? "";
+  const focusCat = focusItem?.file.category ?? null;
+  const isAudioLossy = ["mp3", "m4a", "aac", "ogg", "opus"].includes(targetFmt);
+  const isAudioLossless = ["wav", "flac"].includes(targetFmt);
+  const isGifTarget = targetFmt === "gif" && focusCat === "video";
+  const isImgLossless = ["png", "bmp", "ico", "tiff", "gif"].includes(targetFmt);
+
   let fieldsHtml = "";
 
   if (state.advancedTab === "general") {
+    const folderDisplay = o.customOutputDir
+      ? o.customOutputDir.split(/[\\/]/).filter(Boolean).pop() ?? o.customOutputDir
+      : "Scegli cartella…";
     fieldsHtml = `
       <div class="adv-field">
         <span class="adv-label">Destinazione</span>
@@ -693,6 +703,11 @@ function renderAdvancedPanel(): string {
           <button type="button" class="seg-btn ${o.outputMode === "same" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="same">Stessa</button>
           <button type="button" class="seg-btn ${o.outputMode === "custom" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="custom">Scelta</button>
         </div>
+        ${
+          o.outputMode === "custom"
+            ? `<button type="button" class="adv-folder-btn" data-action="pick-output-dir" title="${escapeHtml(o.customOutputDir || "Scegli cartella")}">${ICONS.folder} <span>${escapeHtml(folderDisplay)}</span></button>`
+            : ""
+        }
       </div>
       <div class="adv-field">
         <span class="adv-label">Se esiste già</span>
@@ -702,88 +717,270 @@ function renderAdvancedPanel(): string {
           <button type="button" class="seg-btn ${o.overwritePolicy === "skip" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="skip">Salta</button>
         </div>
       </div>
-      <div class="adv-field">
+      <div class="adv-field ${o.overwritePolicy !== "suffix" ? "is-dimmed" : ""}">
         <label class="adv-label" for="opt-suffix">Suffisso nome</label>
-        <input id="opt-suffix" class="input-box" type="text" value="${escapeHtml(o.filenameSuffix)}" data-live-opt="filenameSuffix" placeholder="_converted" />
+        <input id="opt-suffix" class="input-box" type="text" value="${escapeHtml(o.filenameSuffix)}" data-live-opt="filenameSuffix" placeholder="_converted" ${o.overwritePolicy !== "suffix" ? "disabled" : ""} />
       </div>
     `;
   } else if (state.advancedTab === "image") {
-    fieldsHtml = `
-      <div class="adv-field">
-        <div class="adv-field-head">
-          <label class="adv-label" for="opt-img-quality">Qualità</label>
-          <span class="adv-val tabular" id="val-imageQuality">${o.imageQuality}%</span>
+    if (focusCat === "image" && targetFmt === "pdf") {
+      fieldsHtml = `
+        <div class="adv-field">
+          <span class="adv-label">Compressione PDF</span>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${o.pdfCompression === "none" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="none">No</button>
+            <button type="button" class="seg-btn ${o.pdfCompression === "balanced" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="balanced">Media</button>
+            <button type="button" class="seg-btn ${o.pdfCompression === "strong" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="strong">Forte</button>
+          </div>
         </div>
-        <input id="opt-img-quality" class="range-input" type="range" min="10" max="100" step="1" value="${o.imageQuality}" data-live-range="imageQuality" />
-      </div>
-      <div class="adv-field">
-        <span class="adv-label">Ridimensiona</span>
-        <div class="segmented">
-          <button type="button" class="seg-btn ${o.imageResizeMode === "original" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="original">Orig.</button>
-          <button type="button" class="seg-btn ${o.imageResizeMode === "maxWidth" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="maxWidth">Max px</button>
-          <button type="button" class="seg-btn ${o.imageResizeMode === "scale" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="scale">Scala %</button>
+        <div class="adv-field">
+          <span class="adv-label">Sfondo trasparenze</span>
+          <div class="color-pick-row">
+            <input type="color" class="color-swatch" value="${escapeHtml(o.jpgBackground)}" data-live-opt="jpgBackground" />
+            <span class="adv-val tabular">${escapeHtml(o.jpgBackground.toUpperCase())}</span>
+          </div>
         </div>
-      </div>
-      <div class="adv-field" style="justify-content: center;">
-        <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
-          <span class="adv-label" style="color: var(--text-primary);">Rimuovi EXIF (Privacy)</span>
-          <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
-        </button>
-      </div>
-    `;
+        <div class="adv-field adv-field-hint">
+          <span class="adv-label">Immagine → PDF</span>
+          <span class="adv-hint">Pagina dimensionata automaticamente sulle proporzioni dell'immagine.</span>
+        </div>
+      `;
+    } else {
+      const qualityField = isImgLossless
+        ? `
+          <div class="adv-field adv-field-hint">
+            <span class="adv-label">Qualità (${targetFmt.toUpperCase()})</span>
+            <span class="adv-hint">Formato lossless: nessuna perdita di qualità da regolare.</span>
+          </div>
+        `
+        : `
+          <div class="adv-field">
+            <div class="adv-field-head">
+              <label class="adv-label" for="opt-img-quality">Qualità</label>
+              <span class="adv-val tabular" id="val-imageQuality">${o.imageQuality}%</span>
+            </div>
+            <input id="opt-img-quality" class="range-input" type="range" min="10" max="100" step="1" value="${o.imageQuality}" data-live-range="imageQuality" />
+          </div>
+        `;
+
+      const resizeValueField =
+        o.imageResizeMode === "maxWidth"
+          ? `
+            <div class="adv-field">
+              <label class="adv-label" for="opt-img-maxw">Larghezza max (px)</label>
+              <input id="opt-img-maxw" class="input-box" type="number" min="32" max="16000" step="10" value="${o.imageMaxWidth}" data-live-number="imageMaxWidth" />
+            </div>
+          `
+          : o.imageResizeMode === "scale"
+          ? `
+            <div class="adv-field">
+              <div class="adv-field-head">
+                <label class="adv-label" for="opt-img-scale">Scala</label>
+                <span class="adv-val tabular" id="val-imageScalePercent">${o.imageScalePercent}%</span>
+              </div>
+              <input id="opt-img-scale" class="range-input" type="range" min="10" max="200" step="5" value="${o.imageScalePercent}" data-live-range="imageScalePercent" />
+            </div>
+          `
+          : "";
+
+      const jpgBgField =
+        targetFmt === "jpg"
+          ? `
+            <div class="adv-field">
+              <span class="adv-label">Sfondo trasparenze</span>
+              <div class="color-pick-row">
+                <input type="color" class="color-swatch" value="${escapeHtml(o.jpgBackground)}" data-live-opt="jpgBackground" />
+                <span class="adv-val tabular">${escapeHtml(o.jpgBackground.toUpperCase())}</span>
+              </div>
+            </div>
+          `
+          : "";
+
+      fieldsHtml = `
+        ${qualityField}
+        <div class="adv-field">
+          <span class="adv-label">Ridimensiona</span>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${o.imageResizeMode === "original" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="original">Orig.</button>
+            <button type="button" class="seg-btn ${o.imageResizeMode === "maxWidth" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="maxWidth">Max px</button>
+            <button type="button" class="seg-btn ${o.imageResizeMode === "scale" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="scale">Scala %</button>
+          </div>
+        </div>
+        ${resizeValueField}
+        <div class="adv-field" style="justify-content: center;">
+          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
+            <span class="adv-label" style="color: var(--text-primary);">Rimuovi EXIF (Privacy)</span>
+            <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
+          </button>
+        </div>
+        ${jpgBgField}
+      `;
+    }
   } else if (state.advancedTab === "media") {
-    fieldsHtml = `
-      <div class="adv-field">
-        <span class="adv-label">Profilo FFmpeg</span>
-        <div class="segmented">
-          <button type="button" class="seg-btn ${o.videoPreset === "fast" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="fast">Veloce</button>
-          <button type="button" class="seg-btn ${o.videoPreset === "balanced" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="balanced">Bilanc.</button>
-          <button type="button" class="seg-btn ${o.videoPreset === "quality" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="quality">Qualità</button>
+    if (isAudioLossy) {
+      fieldsHtml = `
+        <div class="adv-field">
+          <div class="adv-field-head">
+            <span class="adv-label">Qualità Audio (Bitrate)</span>
+            <span class="adv-val tabular">${o.audioBitrate}</span>
+          </div>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${o.audioBitrate === "128k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="128k">128k</button>
+            <button type="button" class="seg-btn ${o.audioBitrate === "192k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="192k">192k</button>
+            <button type="button" class="seg-btn ${o.audioBitrate === "256k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="256k">256k</button>
+            <button type="button" class="seg-btn ${o.audioBitrate === "320k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="320k">320k</button>
+          </div>
         </div>
-      </div>
-      <div class="adv-field">
-        <label class="adv-label" for="opt-video-res">Risoluzione</label>
-        <select id="opt-video-res" class="select-box" data-select-opt="videoResolution">
-          <option value="original" ${o.videoResolution === "original" ? "selected" : ""}>Originale</option>
-          <option value="2160p" ${o.videoResolution === "2160p" ? "selected" : ""}>4K (2160p)</option>
-          <option value="1080p" ${o.videoResolution === "1080p" ? "selected" : ""}>1080p</option>
-          <option value="720p" ${o.videoResolution === "720p" ? "selected" : ""}>720p</option>
-          <option value="480p" ${o.videoResolution === "480p" ? "selected" : ""}>480p</option>
-        </select>
-      </div>
-      <div class="adv-field">
-        <div class="adv-field-head">
-          <label class="adv-label" for="opt-target-mb">Limite MB / Audio</label>
-          <span class="adv-val">${o.audioBitrate}</span>
+        <div class="adv-field" style="justify-content: center;">
+          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
+            <span class="adv-label" style="color: var(--text-primary);">Rimuovi metadati / Tag</span>
+            <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
+          </button>
         </div>
-        <input id="opt-target-mb" class="input-box" type="number" min="1" max="4096" step="0.5" placeholder="Max MB (es. 9.5)" value="${o.videoTargetMb ?? ""}" data-live-nullable-number="videoTargetMb" />
-      </div>
-    `;
+        <div class="adv-field adv-field-hint">
+          <span class="adv-label">Output solo audio (${targetFmt.toUpperCase()})</span>
+          <span class="adv-hint">320k = massima qualità · 192k = bilanciato · 128k = leggero.</span>
+        </div>
+      `;
+    } else if (isAudioLossless) {
+      fieldsHtml = `
+        <div class="adv-field adv-field-hint">
+          <span class="adv-label">Audio Lossless (${targetFmt.toUpperCase()})</span>
+          <span class="adv-hint">Qualità originale senza perdita: nessun bitrate da comprimere.</span>
+        </div>
+        <div class="adv-field" style="justify-content: center;">
+          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
+            <span class="adv-label" style="color: var(--text-primary);">Rimuovi metadati / Tag</span>
+            <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
+          </button>
+        </div>
+      `;
+    } else if (isGifTarget) {
+      fieldsHtml = `
+        <div class="adv-field">
+          <label class="adv-label" for="opt-video-res">Risoluzione GIF</label>
+          <select id="opt-video-res" class="select-box" data-select-opt="videoResolution">
+            <option value="original" ${o.videoResolution === "original" ? "selected" : ""}>Originale (max 720px)</option>
+            <option value="1080p" ${o.videoResolution === "1080p" ? "selected" : ""}>1080p</option>
+            <option value="720p" ${o.videoResolution === "720p" ? "selected" : ""}>720p</option>
+            <option value="480p" ${o.videoResolution === "480p" ? "selected" : ""}>480p (consigliata)</option>
+          </select>
+        </div>
+        <div class="adv-field adv-field-hint">
+          <span class="adv-label">Ottimizzazione GIF</span>
+          <span class="adv-hint">Genera una palette adattiva a 256 colori a 15 fps con FFmpeg.</span>
+        </div>
+      `;
+    } else {
+      const dim = o.streamCopy ? "is-dimmed" : "";
+      const dis = o.streamCopy ? "disabled" : "";
+      fieldsHtml = `
+        <div class="adv-field ${dim}">
+          <span class="adv-label">Profilo FFmpeg</span>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${o.videoPreset === "fast" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="fast" ${dis}>Veloce</button>
+            <button type="button" class="seg-btn ${o.videoPreset === "balanced" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="balanced" ${dis}>Bilanc.</button>
+            <button type="button" class="seg-btn ${o.videoPreset === "quality" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="quality" ${dis}>Qualità</button>
+          </div>
+        </div>
+        <div class="adv-field ${dim}">
+          <label class="adv-label" for="opt-video-res">Risoluzione</label>
+          <select id="opt-video-res" class="select-box" data-select-opt="videoResolution" ${dis}>
+            <option value="original" ${o.videoResolution === "original" ? "selected" : ""}>Originale</option>
+            <option value="2160p" ${o.videoResolution === "2160p" ? "selected" : ""}>4K (2160p)</option>
+            <option value="1080p" ${o.videoResolution === "1080p" ? "selected" : ""}>1080p</option>
+            <option value="720p" ${o.videoResolution === "720p" ? "selected" : ""}>720p</option>
+            <option value="480p" ${o.videoResolution === "480p" ? "selected" : ""}>480p</option>
+          </select>
+        </div>
+        <div class="adv-field ${dim}">
+          <div class="adv-field-head">
+            <span class="adv-label">Bitrate Audio</span>
+            <span class="adv-val tabular">${o.audioBitrate}</span>
+          </div>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${o.audioBitrate === "128k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="128k" ${dis}>128k</button>
+            <button type="button" class="seg-btn ${o.audioBitrate === "192k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="192k" ${dis}>192k</button>
+            <button type="button" class="seg-btn ${o.audioBitrate === "256k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="256k" ${dis}>256k</button>
+            <button type="button" class="seg-btn ${o.audioBitrate === "320k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="320k" ${dis}>320k</button>
+          </div>
+        </div>
+        <div class="adv-field ${dim}">
+          <label class="adv-label" for="opt-target-mb">Limite dimensione (MB)</label>
+          <input id="opt-target-mb" class="input-box" type="number" min="1" max="4096" step="0.5" placeholder="Max MB (es. 9.5)" value="${o.videoTargetMb ?? ""}" data-live-nullable-number="videoTargetMb" ${dis} />
+        </div>
+        <div class="adv-field" style="justify-content: center;">
+          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="streamCopy">
+            <span class="adv-label" style="color: var(--text-primary);">Copia diretta (Remux)</span>
+            <span class="switch-track ${o.streamCopy ? "on" : ""}"></span>
+          </button>
+        </div>
+        <div class="adv-field" style="justify-content: center;">
+          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
+            <span class="adv-label" style="color: var(--text-primary);">Rimuovi metadati</span>
+            <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
+          </button>
+        </div>
+      `;
+    }
   } else {
-    fieldsHtml = `
-      <div class="adv-field" style="justify-content: center;">
-        <button type="button" class="switch-inline" data-action="toggle-opt" data-key="dataPrettyPrint">
-          <span class="adv-label" style="color: var(--text-primary);">Pretty-Print JSON/YAML</span>
-          <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
-        </button>
-      </div>
-      <div class="adv-field">
-        <span class="adv-label">Separatore CSV</span>
-        <div class="segmented">
-          <button type="button" class="seg-btn ${o.csvDelimiter === "," ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=",">,</button>
-          <button type="button" class="seg-btn ${o.csvDelimiter === ";" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=";">;</button>
-          <button type="button" class="seg-btn ${o.csvDelimiter === "\t" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value="\t">Tab</button>
+    if (focusCat === "data") {
+      fieldsHtml = `
+        <div class="adv-field" style="justify-content: center;">
+          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="dataPrettyPrint">
+            <span class="adv-label" style="color: var(--text-primary);">Pretty-Print JSON/YAML</span>
+            <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
+          </button>
         </div>
-      </div>
-      <div class="adv-field">
-        <span class="adv-label">Compressione PDF</span>
-        <div class="segmented">
-          <button type="button" class="seg-btn ${o.pdfCompression === "none" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="none">No</button>
-          <button type="button" class="seg-btn ${o.pdfCompression === "balanced" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="balanced">Media</button>
-          <button type="button" class="seg-btn ${o.pdfCompression === "strong" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="strong">Forte</button>
+        <div class="adv-field">
+          <span class="adv-label">Separatore CSV</span>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${o.csvDelimiter === "," ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=",">,</button>
+            <button type="button" class="seg-btn ${o.csvDelimiter === ";" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=";">;</button>
+            <button type="button" class="seg-btn ${o.csvDelimiter === "\t" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value="\t">Tab</button>
+          </div>
         </div>
-      </div>
-    `;
+      `;
+    } else if (focusCat === "archive") {
+      fieldsHtml = `
+        <div class="adv-field adv-field-hint">
+          <span class="adv-label">Archivio (${targetFmt.toUpperCase()})</span>
+          <span class="adv-hint">Estrazione e ricompressione sicura in locale con protezione percorsi.</span>
+        </div>
+      `;
+    } else if (focusCat === "document" && targetFmt !== "pdf") {
+      fieldsHtml = `
+        <div class="adv-field adv-field-hint">
+          <span class="adv-label">Documento (${targetFmt.toUpperCase()})</span>
+          <span class="adv-hint">Conversione pulita UTF-8 senza opzioni aggiuntive richieste.</span>
+        </div>
+      `;
+    } else {
+      fieldsHtml = `
+        <div class="adv-field" style="justify-content: center;">
+          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="dataPrettyPrint">
+            <span class="adv-label" style="color: var(--text-primary);">Pretty-Print JSON/YAML</span>
+            <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
+          </button>
+        </div>
+        <div class="adv-field">
+          <span class="adv-label">Separatore CSV</span>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${o.csvDelimiter === "," ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=",">,</button>
+            <button type="button" class="seg-btn ${o.csvDelimiter === ";" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=";">;</button>
+            <button type="button" class="seg-btn ${o.csvDelimiter === "\t" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value="\t">Tab</button>
+          </div>
+        </div>
+        <div class="adv-field">
+          <span class="adv-label">Compressione PDF</span>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${o.pdfCompression === "none" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="none">No</button>
+            <button type="button" class="seg-btn ${o.pdfCompression === "balanced" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="balanced">Media</button>
+            <button type="button" class="seg-btn ${o.pdfCompression === "strong" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="strong">Forte</button>
+          </div>
+        </div>
+      `;
+    }
   }
 
   return `
@@ -1479,6 +1676,16 @@ function setupEventListeners(): void {
       return;
     }
 
+    const numKey = target.dataset.liveNumber as keyof AdvancedOptions | undefined;
+    if (numKey) {
+      const parsed = Number(target.value);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        (state.options as unknown as Record<string, unknown>)[numKey] = Math.round(parsed);
+        updateLivePipelinePreview();
+      }
+      return;
+    }
+
     const nullableNumKey = target.dataset.liveNullableNumber as
       | keyof AdvancedOptions
       | undefined;
@@ -1512,6 +1719,7 @@ function setupEventListeners(): void {
 
     if (
       target.dataset.liveRange ||
+      target.dataset.liveNumber ||
       target.dataset.liveNullableNumber ||
       target.dataset.liveOpt
     ) {

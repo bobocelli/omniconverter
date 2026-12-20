@@ -313,7 +313,16 @@ export function describePipeline(
     : `${src} → ${tgt}`;
 
   if (category === "image") {
-    const parts = [`Qualità ${options.imageQuality}%`];
+    if (targetFormat === "pdf") {
+      return `${route}  ·  Compressione PDF ${options.pdfCompression}`;
+    }
+    const isLossyImg = ["jpg", "webp", "avif", "heic"].includes(targetFormat);
+    const parts: string[] = [];
+    if (isLossyImg) {
+      parts.push(`Qualità ${options.imageQuality}%`);
+    } else {
+      parts.push("Lossless");
+    }
     if (options.imageResizeMode === "maxWidth") {
       parts.push(`Max ${options.imageMaxWidth}px`);
     } else if (options.imageResizeMode === "scale") {
@@ -326,7 +335,17 @@ export function describePipeline(
   if (category === "video" || category === "audio") {
     const parts: string[] = [];
     if (targetObj?.category === "audio") {
-      parts.push(`Audio ${options.audioBitrate}`);
+      if (targetFormat === "wav" || targetFormat === "flac") {
+        parts.push("Audio Lossless");
+      } else {
+        parts.push(`Audio ${options.audioBitrate}`);
+      }
+      if (options.stripMetadata) parts.push("Tag rimossi");
+    } else if (targetFormat === "gif") {
+      parts.push("GIF palette 256");
+      if (options.videoResolution !== "original") {
+        parts.push(options.videoResolution);
+      }
     } else if (options.streamCopy) {
       parts.push("Stream Copy (senza ricodifica)");
     } else {
@@ -334,6 +353,7 @@ export function describePipeline(
       if (options.videoResolution !== "original") {
         parts.push(options.videoResolution);
       }
+      parts.push(`Audio ${options.audioBitrate}`);
       if (options.videoTargetMb) {
         parts.push(`Target ≤ ${options.videoTargetMb} MB`);
       }
