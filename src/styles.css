@@ -829,6 +829,65 @@ svg {
   color: var(--text-secondary);
 }
 
+.adv-label[data-tip] {
+  width: fit-content;
+  cursor: help;
+  text-decoration: underline dotted;
+  text-decoration-color: var(--text-tertiary);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+
+.adv-label[data-tip]:hover {
+  color: var(--text-primary);
+  text-decoration-color: var(--fluent-text);
+}
+
+.app-tooltip {
+  position: fixed;
+  z-index: 9999;
+  max-width: 245px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 1.42;
+  font-weight: 450;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 75ms ease-out, transform 75ms ease-out;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  color: #1e293b;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14), 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.app-tooltip.below {
+  transform: translateY(-3px);
+}
+
+.app-tooltip.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+[data-theme="dark"] .app-tooltip {
+  background: #383d48;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #e6e9ef;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-tooltip {
+    transition: none;
+  }
+}
+
 .adv-val {
   font-family: var(--font-mono);
   font-size: 11.5px;

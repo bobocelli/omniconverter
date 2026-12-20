@@ -698,7 +698,7 @@ function renderAdvancedPanel(): string {
       : "Scegli cartella…";
     fieldsHtml = `
       <div class="adv-field">
-        <span class="adv-label">Destinazione</span>
+        <span class="adv-label" data-tip="Salva il file convertito nella stessa cartella dell'originale oppure in una cartella scelta da te.">Destinazione</span>
         <div class="segmented">
           <button type="button" class="seg-btn ${o.outputMode === "same" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="same">Stessa</button>
           <button type="button" class="seg-btn ${o.outputMode === "custom" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="custom">Scelta</button>
@@ -710,7 +710,7 @@ function renderAdvancedPanel(): string {
         }
       </div>
       <div class="adv-field">
-        <span class="adv-label">Se esiste già</span>
+        <span class="adv-label" data-tip="Sceglie cosa fare se esiste già un file con lo stesso nome: aggiungi suffisso, sovrascrivi o salta.">Se esiste già</span>
         <div class="segmented">
           <button type="button" class="seg-btn ${o.overwritePolicy === "suffix" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="suffix">Suffisso</button>
           <button type="button" class="seg-btn ${o.overwritePolicy === "overwrite" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="overwrite">Sovrascr.</button>
@@ -718,7 +718,7 @@ function renderAdvancedPanel(): string {
         </div>
       </div>
       <div class="adv-field ${o.overwritePolicy !== "suffix" ? "is-dimmed" : ""}">
-        <label class="adv-label" for="opt-suffix">Suffisso nome</label>
+        <label class="adv-label" for="opt-suffix" data-tip="Testo aggiunto alla fine del nome file per non sovrascrivere l'originale (es. foto_converted.jpg).">Suffisso nome</label>
         <input id="opt-suffix" class="input-box" type="text" value="${escapeHtml(o.filenameSuffix)}" data-live-opt="filenameSuffix" placeholder="_converted" ${o.overwritePolicy !== "suffix" ? "disabled" : ""} />
       </div>
     `;
@@ -726,7 +726,7 @@ function renderAdvancedPanel(): string {
     if (focusCat === "image" && targetFmt === "pdf") {
       fieldsHtml = `
         <div class="adv-field">
-          <span class="adv-label">Compressione PDF</span>
+          <span class="adv-label" data-tip="No = qualità massima; Media = buon equilibrio; Forte = riduce molto il peso comprimendo l'immagine.">Compressione PDF</span>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.pdfCompression === "none" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="none">No</button>
             <button type="button" class="seg-btn ${o.pdfCompression === "balanced" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="balanced">Media</button>
@@ -734,7 +734,7 @@ function renderAdvancedPanel(): string {
           </div>
         </div>
         <div class="adv-field">
-          <span class="adv-label">Sfondo trasparenze</span>
+          <span class="adv-label" data-tip="Colore usato per riempire le aree trasparenti (es. PNG) quando esporti in PDF.">Sfondo trasparenze</span>
           <div class="color-pick-row">
             <input type="color" class="color-swatch" value="${escapeHtml(o.jpgBackground)}" data-live-opt="jpgBackground" />
             <span class="adv-val tabular">${escapeHtml(o.jpgBackground.toUpperCase())}</span>
@@ -756,7 +756,7 @@ function renderAdvancedPanel(): string {
         : `
           <div class="adv-field">
             <div class="adv-field-head">
-              <label class="adv-label" for="opt-img-quality">Qualità</label>
+              <label class="adv-label" for="opt-img-quality" data-tip="Più è alta, più l'immagine è nitida ma pesa di più. 80–85% è il miglior compromesso.">Qualità</label>
               <span class="adv-val tabular" id="val-imageQuality">${o.imageQuality}%</span>
             </div>
             <input id="opt-img-quality" class="range-input" type="range" min="10" max="100" step="1" value="${o.imageQuality}" data-live-range="imageQuality" />
@@ -767,7 +767,7 @@ function renderAdvancedPanel(): string {
         o.imageResizeMode === "maxWidth"
           ? `
             <div class="adv-field">
-              <label class="adv-label" for="opt-img-maxw">Larghezza max (px)</label>
+              <label class="adv-label" for="opt-img-maxw" data-tip="Ridimensiona l'immagine solo se supera questa larghezza, mantenendo le proporzioni.">Larghezza max (px)</label>
               <input id="opt-img-maxw" class="input-box" type="number" min="32" max="16000" step="10" value="${o.imageMaxWidth}" data-live-number="imageMaxWidth" />
             </div>
           `
@@ -775,7 +775,7 @@ function renderAdvancedPanel(): string {
           ? `
             <div class="adv-field">
               <div class="adv-field-head">
-                <label class="adv-label" for="opt-img-scale">Scala</label>
+                <label class="adv-label" for="opt-img-scale" data-tip="Riduce o ingrandisce l'immagine in percentuale rispetto alle dimensioni originali.">Scala</label>
                 <span class="adv-val tabular" id="val-imageScalePercent">${o.imageScalePercent}%</span>
               </div>
               <input id="opt-img-scale" class="range-input" type="range" min="10" max="200" step="5" value="${o.imageScalePercent}" data-live-range="imageScalePercent" />
@@ -787,7 +787,7 @@ function renderAdvancedPanel(): string {
         targetFmt === "jpg"
           ? `
             <div class="adv-field">
-              <span class="adv-label">Sfondo trasparenze</span>
+              <span class="adv-label" data-tip="Colore usato per riempire le aree trasparenti (es. PNG o WebP) salvando in JPG.">Sfondo trasparenze</span>
               <div class="color-pick-row">
                 <input type="color" class="color-swatch" value="${escapeHtml(o.jpgBackground)}" data-live-opt="jpgBackground" />
                 <span class="adv-val tabular">${escapeHtml(o.jpgBackground.toUpperCase())}</span>
@@ -799,7 +799,7 @@ function renderAdvancedPanel(): string {
       fieldsHtml = `
         ${qualityField}
         <div class="adv-field">
-          <span class="adv-label">Ridimensiona</span>
+          <span class="adv-label" data-tip="Orig. non modifica la misura; Max px limita la larghezza; Scala % ridimensiona in percentuale.">Ridimensiona</span>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.imageResizeMode === "original" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="original">Orig.</button>
             <button type="button" class="seg-btn ${o.imageResizeMode === "maxWidth" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="maxWidth">Max px</button>
@@ -809,7 +809,7 @@ function renderAdvancedPanel(): string {
         ${resizeValueField}
         <div class="adv-field" style="justify-content: center;">
           <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
-            <span class="adv-label" style="color: var(--text-primary);">Rimuovi EXIF (Privacy)</span>
+            <span class="adv-label" style="color: var(--text-primary);" data-tip="Elimina dati nascosti come posizione GPS, modello fotocamera e data di scatto.">Rimuovi EXIF (Privacy)</span>
             <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
           </button>
         </div>
@@ -821,7 +821,7 @@ function renderAdvancedPanel(): string {
       fieldsHtml = `
         <div class="adv-field">
           <div class="adv-field-head">
-            <span class="adv-label">Qualità Audio (Bitrate)</span>
+            <span class="adv-label" data-tip="Definisce la qualità audio: 128k leggero, 192k bilanciato, 256k alto, 320k qualità massima.">Qualità Audio (Bitrate)</span>
             <span class="adv-val tabular">${o.audioBitrate}</span>
           </div>
           <div class="segmented">
@@ -833,7 +833,7 @@ function renderAdvancedPanel(): string {
         </div>
         <div class="adv-field" style="justify-content: center;">
           <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
-            <span class="adv-label" style="color: var(--text-primary);">Rimuovi metadati / Tag</span>
+            <span class="adv-label" style="color: var(--text-primary);" data-tip="Rimuove tag interni come autore, titolo, commenti e info del dispositivo.">Rimuovi metadati / Tag</span>
             <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
           </button>
         </div>
@@ -850,7 +850,7 @@ function renderAdvancedPanel(): string {
         </div>
         <div class="adv-field" style="justify-content: center;">
           <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
-            <span class="adv-label" style="color: var(--text-primary);">Rimuovi metadati / Tag</span>
+            <span class="adv-label" style="color: var(--text-primary);" data-tip="Rimuove tag interni come autore, titolo, commenti e info del dispositivo.">Rimuovi metadati / Tag</span>
             <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
           </button>
         </div>
@@ -858,7 +858,7 @@ function renderAdvancedPanel(): string {
     } else if (isGifTarget) {
       fieldsHtml = `
         <div class="adv-field">
-          <label class="adv-label" for="opt-video-res">Risoluzione GIF</label>
+          <label class="adv-label" for="opt-video-res" data-tip="Riduce le dimensioni della GIF per ottenere un file molto più leggero.">Risoluzione GIF</label>
           <select id="opt-video-res" class="select-box" data-select-opt="videoResolution">
             <option value="original" ${o.videoResolution === "original" ? "selected" : ""}>Originale (max 720px)</option>
             <option value="1080p" ${o.videoResolution === "1080p" ? "selected" : ""}>1080p</option>
@@ -876,7 +876,7 @@ function renderAdvancedPanel(): string {
       const dis = o.streamCopy ? "disabled" : "";
       fieldsHtml = `
         <div class="adv-field ${dim}">
-          <span class="adv-label">Profilo FFmpeg</span>
+          <span class="adv-label" data-tip="Veloce = conversione rapida; Bilanc. = compromesso ideale; Qualità = compressione più precisa.">Profilo FFmpeg</span>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.videoPreset === "fast" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="fast" ${dis}>Veloce</button>
             <button type="button" class="seg-btn ${o.videoPreset === "balanced" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="balanced" ${dis}>Bilanc.</button>
@@ -884,7 +884,7 @@ function renderAdvancedPanel(): string {
           </div>
         </div>
         <div class="adv-field ${dim}">
-          <label class="adv-label" for="opt-video-res">Risoluzione</label>
+          <label class="adv-label" for="opt-video-res" data-tip="Scala il video alla risoluzione scelta mantenendo le proporzioni. Originale non ridimensiona.">Risoluzione</label>
           <select id="opt-video-res" class="select-box" data-select-opt="videoResolution" ${dis}>
             <option value="original" ${o.videoResolution === "original" ? "selected" : ""}>Originale</option>
             <option value="2160p" ${o.videoResolution === "2160p" ? "selected" : ""}>4K (2160p)</option>
@@ -895,7 +895,7 @@ function renderAdvancedPanel(): string {
         </div>
         <div class="adv-field ${dim}">
           <div class="adv-field-head">
-            <span class="adv-label">Bitrate Audio</span>
+            <span class="adv-label" data-tip="Qualità della traccia audio del video: 128k leggero, 192k bilanciato, 320k massimo.">Bitrate Audio</span>
             <span class="adv-val tabular">${o.audioBitrate}</span>
           </div>
           <div class="segmented">
@@ -906,18 +906,18 @@ function renderAdvancedPanel(): string {
           </div>
         </div>
         <div class="adv-field ${dim}">
-          <label class="adv-label" for="opt-target-mb">Limite dimensione (MB)</label>
+          <label class="adv-label" for="opt-target-mb" data-tip="Calcola automaticamente il bitrate per restare sotto questo peso (es. 9.5 MB per Discord).">Limite dimensione (MB)</label>
           <input id="opt-target-mb" class="input-box" type="number" min="1" max="4096" step="0.5" placeholder="Max MB (es. 9.5)" value="${o.videoTargetMb ?? ""}" data-live-nullable-number="videoTargetMb" ${dis} />
         </div>
         <div class="adv-field" style="justify-content: center;">
           <button type="button" class="switch-inline" data-action="toggle-opt" data-key="streamCopy">
-            <span class="adv-label" style="color: var(--text-primary);">Copia diretta (Remux)</span>
+            <span class="adv-label" style="color: var(--text-primary);" data-tip="Cambia solo il contenitore (es. MKV → MP4) senza ricodificare: istantaneo e senza perdita di qualità.">Copia diretta (Remux)</span>
             <span class="switch-track ${o.streamCopy ? "on" : ""}"></span>
           </button>
         </div>
         <div class="adv-field" style="justify-content: center;">
           <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
-            <span class="adv-label" style="color: var(--text-primary);">Rimuovi metadati</span>
+            <span class="adv-label" style="color: var(--text-primary);" data-tip="Rimuove tag interni, commenti e dati del dispositivo dal file video.">Rimuovi metadati</span>
             <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
           </button>
         </div>
@@ -928,12 +928,12 @@ function renderAdvancedPanel(): string {
       fieldsHtml = `
         <div class="adv-field" style="justify-content: center;">
           <button type="button" class="switch-inline" data-action="toggle-opt" data-key="dataPrettyPrint">
-            <span class="adv-label" style="color: var(--text-primary);">Pretty-Print JSON/YAML</span>
+            <span class="adv-label" style="color: var(--text-primary);" data-tip="Formatta il file con rientri leggibili. Disattivalo per un output compatto.">Pretty-Print JSON/YAML</span>
             <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
           </button>
         </div>
         <div class="adv-field">
-          <span class="adv-label">Separatore CSV</span>
+          <span class="adv-label" data-tip="Carattere che separa le colonne: virgola (standard), punto e virgola (Excel italiano) o Tab.">Separatore CSV</span>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.csvDelimiter === "," ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=",">,</button>
             <button type="button" class="seg-btn ${o.csvDelimiter === ";" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=";">;</button>
@@ -959,12 +959,12 @@ function renderAdvancedPanel(): string {
       fieldsHtml = `
         <div class="adv-field" style="justify-content: center;">
           <button type="button" class="switch-inline" data-action="toggle-opt" data-key="dataPrettyPrint">
-            <span class="adv-label" style="color: var(--text-primary);">Pretty-Print JSON/YAML</span>
+            <span class="adv-label" style="color: var(--text-primary);" data-tip="Formatta il file con rientri leggibili. Disattivalo per un output compatto.">Pretty-Print JSON/YAML</span>
             <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
           </button>
         </div>
         <div class="adv-field">
-          <span class="adv-label">Separatore CSV</span>
+          <span class="adv-label" data-tip="Carattere che separa le colonne: virgola (standard), punto e virgola (Excel italiano) o Tab.">Separatore CSV</span>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.csvDelimiter === "," ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=",">,</button>
             <button type="button" class="seg-btn ${o.csvDelimiter === ";" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=";">;</button>
@@ -972,7 +972,7 @@ function renderAdvancedPanel(): string {
           </div>
         </div>
         <div class="adv-field">
-          <span class="adv-label">Compressione PDF</span>
+          <span class="adv-label" data-tip="No = qualità massima; Media = buon equilibrio; Forte = riduce molto il peso del PDF.">Compressione PDF</span>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.pdfCompression === "none" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="none">No</button>
             <button type="button" class="seg-btn ${o.pdfCompression === "balanced" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="balanced">Media</button>
@@ -1866,8 +1866,76 @@ async function setupTauriNativeHooks(): Promise<void> {
   }
 }
 
+function setupInstantTooltip(): void {
+  let tipEl = document.getElementById("app-tooltip");
+  if (!tipEl) {
+    tipEl = document.createElement("div");
+    tipEl.id = "app-tooltip";
+    tipEl.className = "app-tooltip";
+    tipEl.setAttribute("role", "tooltip");
+    document.body.appendChild(tipEl);
+  }
+
+  let activeTarget: HTMLElement | null = null;
+
+  const hide = () => {
+    activeTarget = null;
+    tipEl!.classList.remove("visible");
+  };
+
+  const show = (target: HTMLElement) => {
+    const text = target.getAttribute("data-tip");
+    if (!text) return;
+    activeTarget = target;
+    tipEl!.textContent = text;
+    tipEl!.classList.remove("below");
+    tipEl!.classList.add("visible");
+
+    const rect = target.getBoundingClientRect();
+    const tipRect = tipEl!.getBoundingClientRect();
+    const gap = 8;
+    const pad = 10;
+
+    let left = rect.left + rect.width / 2 - tipRect.width / 2;
+    left = Math.max(pad, Math.min(left, window.innerWidth - tipRect.width - pad));
+
+    let top = rect.top - tipRect.height - gap;
+    if (top < pad) {
+      top = rect.bottom + gap;
+      tipEl!.classList.add("below");
+    }
+
+    tipEl!.style.left = `${Math.round(left)}px`;
+    tipEl!.style.top = `${Math.round(top)}px`;
+  };
+
+  document.addEventListener("mouseover", (ev) => {
+    const el = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-tip]");
+    if (el) {
+      if (el !== activeTarget) show(el);
+    } else if (activeTarget) {
+      hide();
+    }
+  });
+
+  document.addEventListener("mouseout", (ev) => {
+    if (!activeTarget) return;
+    const related = ev.relatedTarget as HTMLElement | null;
+    if (!related || !activeTarget.contains(related)) {
+      const nextTip = related?.closest<HTMLElement>("[data-tip]");
+      if (nextTip) show(nextTip);
+      else hide();
+    }
+  });
+
+  document.addEventListener("pointerdown", hide, true);
+  window.addEventListener("scroll", hide, true);
+  window.addEventListener("blur", hide);
+}
+
 window.addEventListener("DOMContentLoaded", () => {
   renderApp();
   setupEventListeners();
+  setupInstantTooltip();
   void setupTauriNativeHooks();
 });
