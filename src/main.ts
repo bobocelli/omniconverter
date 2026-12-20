@@ -13,12 +13,14 @@ import {
   describePipeline,
   formatBytes,
   getDefaultTargetFormat,
+  getFormatById,
   getTargetFormatsFor,
 } from "./catalog";
 import { ICONS, getCategoryIcon } from "./icons";
 import type {
   AdvancedOptions,
   ConvertResult,
+  EngineStatus,
   FileCategory,
   FileInfo,
   FormatOption,
@@ -30,6 +32,7 @@ import type {
 
 type AdvancedTab = "general" | "image" | "media" | "data";
 type QueueViewMode = "list" | "tiles";
+type QueueFilter = "all" | "ready" | "done" | "error";
 type UpdaterStatus =
   | "idle"
   | "checking"
@@ -56,6 +59,7 @@ interface AppState {
   theme: ThemeMode;
   viewMode: QueueViewMode;
   queue: QueueItem[];
+  queueFilter: QueueFilter;
   selectedItemId: string | null;
   activePresetId: string | null;
   advancedOpen: boolean;
@@ -67,6 +71,8 @@ interface AppState {
   pickerQuery: string;
   pickerHighlightIndex: number;
   isConverting: boolean;
+  stopRequested: boolean;
+  batchProgress: { current: number; total: number } | null;
   isDragging: boolean;
   appVersion: string;
   updater: UpdaterState;
@@ -140,6 +146,7 @@ const state: AppState = {
   theme: loadInitialTheme(),
   viewMode: initialPrefs.viewMode,
   queue: [],
+  queueFilter: "all",
   selectedItemId: null,
   activePresetId: null,
   advancedOpen: initialPrefs.advancedOpen,
@@ -151,6 +158,8 @@ const state: AppState = {
   pickerQuery: "",
   pickerHighlightIndex: 0,
   isConverting: false,
+  stopRequested: false,
+  batchProgress: null,
   isDragging: false,
   appVersion: "",
   updater: {
@@ -188,6 +197,7 @@ function countModifiedOptions(): number {
   if (o.outputMode !== d.outputMode) count++;
   if (o.overwritePolicy !== d.overwritePolicy) count++;
   if (o.filenameSuffix !== d.filenameSuffix) count++;
+  if (o.recursiveFolderImport !== d.recursiveFolderImport) count++;
   if (o.imageQuality !== d.imageQuality) count++;
   if (o.imageResizeMode !== d.imageResizeMode) count++;
   if (o.stripMetadata !== d.stripMetadata) count++;
@@ -215,6 +225,98 @@ function getSelectedOrFirstItem(): QueueItem | null {
     if (found) return found;
   }
   return state.queue[0] ?? null;
+}
+
+function getEngineInstallCommand(engineId: string): string | null {
+  const os = state.capabilities?.os ?? "windows";
+  const win: Record<string, string> = {
+    ffmpeg: "winget install Gyan.FFmpeg",
+    pandoc: "winget install JohnMacFarlane.Pandoc",
+    magick: "winget install ImageMagick.ImageMagick",
+    soffice: "winget install TheDocumentFoundation.LibreOffice",
+    "7z": "winget install 7zip.7zip",
+  };
+  const mac: Record<string, string> = {
+    ffmpeg: "brew install ffmpeg",
+    pandoc: "brew install pandoc",
+    magick: "brew install imagemagick",
+    soffice: "brew install --cask libreoffice",
+    "7z": "brew install p7zip",
+  };
+  const linux: Record<string, string> = {
+    ffmpeg: "sudo apt install ffmpeg",
+    pandoc: "sudo apt install pandoc",
+    magick: "sudo apt install imagemagick",
+    soffice: "sudo apt install libreoffice",
+    "7z": "sudo apt install p7zip-full",
+  };
+  const table = os === "macos" ? mac : os === "linux" ? linux : win;
+  return table[engineId] ?? null;
+}
+
+function getRequiredEngineId(
+  sourceFormat: string,
+  targetFormat: string,
+  category: FileCategory
+): string | null {
+  const src = sourceFormat.toLowerCase();
+  const dst = targetFormat.toLowerCase();
+
+  if (category === "video" || category === "audio") return "ffmpeg";
+  if (category === "image") {
+    if (dst === "gif" && src !== "gif") return "ffmpeg";
+    if (dst === "pdf") return "rust";
+    return "rust";
+  }
+  if (category === "data") return "rust";
+  if (category === "archive") {
+    if (src === "7z" || src === "rar" || dst === "7z") return "7z";
+    return "rust";
+  }
+  if (category === "document") {
+    const nativeText = new Set(["md", "html", "txt"]);
+    if (nativeText.has(src) && nativeText.has(dst)) return "rust";
+    if (src === "pdf" && (dst === "png" || dst === "jpg")) return "magick";
+    if (dst === "pdf") return "soffice";
+    return "pandoc";
+  }
+  const fmt = getFormatById(dst);
+  return fmt?.engine ?? null;
+}
+
+function getMissingEngineFor(
+  sourceFormat: string,
+  targetFormat: string,
+  category: FileCategory
+): EngineStatus | null {
+  const engines = state.capabilities?.engines;
+  if (!engines || engines.length === 0) return null;
+  const reqId = getRequiredEngineId(sourceFormat, targetFormat, category);
+  if (!reqId || reqId === "rust") return null;
+  const found = engines.find((e) => e.id === reqId);
+  if (found && !found.available) return found;
+  return null;
+}
+
+function getVisibleQueueItems(): QueueItem[] {
+  if (state.queueFilter === "all") return state.queue;
+  return state.queue.filter((item) => {
+    if (state.queueFilter === "ready") {
+      return item.status === "ready" || item.status === "queued" || item.status === "converting";
+    }
+    return item.status === state.queueFilter;
+  });
+}
+
+async function copyInstallCommand(engineId: string): Promise<void> {
+  const cmd = getEngineInstallCommand(engineId);
+  if (!cmd) return;
+  try {
+    await navigator.clipboard.writeText(cmd);
+    showToast(`Copiato: ${cmd}`);
+  } catch {
+    showToast(cmd);
+  }
 }
 
 function showToast(message: string): void {
@@ -261,7 +363,10 @@ async function addFilePaths(
   let inspected: FileInfo[] = [];
   if (isTauriRuntime()) {
     try {
-      inspected = await invoke<FileInfo[]>("inspect_files", { paths });
+      inspected = await invoke<FileInfo[]>("inspect_files", {
+        paths,
+        recursive: state.options.recursiveFolderImport,
+      });
     } catch (err) {
       showToast(`Errore lettura file: ${String(err)}`);
       return;
@@ -408,6 +513,65 @@ async function revealFileInOs(path: string): Promise<void> {
   } catch (err) {
     showToast(`Impossibile aprire la cartella: ${String(err)}`);
   }
+}
+
+async function openFileInOs(path: string): Promise<void> {
+  if (!isTauriRuntime() || !path) return;
+  try {
+    await invoke("open_file_path", { path });
+  } catch (err) {
+    showToast(`Impossibile aprire il file: ${String(err)}`);
+  }
+}
+
+function duplicateItem(itemId: string): void {
+  if (state.isConverting) return;
+  const idx = state.queue.findIndex((q) => q.id === itemId);
+  if (idx === -1) return;
+  const orig = state.queue[idx];
+  const validFormats = getTargetFormatsFor(
+    orig.file.category,
+    orig.file.detectedFormat
+  );
+  const altFormat =
+    validFormats.find((f) => f.id !== orig.targetFormat)?.id ??
+    orig.targetFormat;
+
+  const clone: QueueItem = {
+    id: uid(),
+    file: orig.file,
+    targetFormat: altFormat,
+    status: "ready",
+    progress: 0,
+    activePresetId: null,
+  };
+  state.queue.splice(idx + 1, 0, clone);
+  state.selectedItemId = clone.id;
+  renderApp();
+  showToast(`Duplicato → ${altFormat.toUpperCase()}`);
+}
+
+function clearCompletedItems(): void {
+  if (state.isConverting) return;
+  const before = state.queue.length;
+  state.queue = state.queue.filter((item) => item.status !== "done");
+  const removed = before - state.queue.length;
+  if (removed === 0) return;
+  if (
+    state.selectedItemId &&
+    !state.queue.some((q) => q.id === state.selectedItemId)
+  ) {
+    state.selectedItemId = state.queue[0]?.id ?? null;
+  }
+  if (state.queueFilter === "done") {
+    state.queueFilter = "all";
+  }
+  renderApp();
+  showToast(
+    removed === 1
+      ? "Rimosso 1 file completato"
+      : `Rimossi ${removed} file completati`
+  );
 }
 
 async function checkForAppUpdates(manual = false): Promise<void> {
@@ -632,21 +796,18 @@ function selectPickerFormat(formatId: string): void {
   renderApp();
 }
 
-async function runQueueConversion(): Promise<void> {
-  if (state.isConverting || state.queue.length === 0) return;
+async function convertItems(targets: QueueItem[]): Promise<void> {
+  if (state.isConverting || targets.length === 0) return;
 
   if (!isTauriRuntime()) {
     showToast("La conversione locale richiede l'app desktop Tauri");
     return;
   }
 
-  let targets = state.queue.filter((item) => item.status !== "done");
-  if (targets.length === 0) {
-    // Re-convert all items if all were already completed
-    targets = [...state.queue];
-  }
-
   state.isConverting = true;
+  state.stopRequested = false;
+  state.batchProgress = { current: 0, total: targets.length };
+
   for (const item of targets) {
     item.status = "queued";
     item.progress = 8;
@@ -657,8 +818,20 @@ async function runQueueConversion(): Promise<void> {
 
   let okCount = 0;
   let errCount = 0;
+  let stopped = false;
 
-  for (const item of targets) {
+  for (let i = 0; i < targets.length; i++) {
+    if (state.stopRequested) {
+      stopped = true;
+      for (let j = i; j < targets.length; j++) {
+        targets[j].status = "ready";
+        targets[j].progress = 0;
+      }
+      break;
+    }
+
+    const item = targets[i];
+    state.batchProgress = { current: i + 1, total: targets.length };
     item.status = "converting";
     item.progress = 5;
     renderApp();
@@ -711,9 +884,17 @@ async function runQueueConversion(): Promise<void> {
   }
 
   state.isConverting = false;
+  state.stopRequested = false;
+  state.batchProgress = null;
   renderApp();
 
-  if (errCount === 0) {
+  if (stopped) {
+    showToast(
+      okCount > 0
+        ? `Coda fermata (${okCount} completati)`
+        : "Conversione fermata"
+    );
+  } else if (errCount === 0) {
     showToast(
       okCount === 1
         ? "File convertito con successo"
@@ -724,6 +905,34 @@ async function runQueueConversion(): Promise<void> {
   } else {
     showToast("Nessun file convertito — controlla i dettagli nella coda");
   }
+}
+
+async function runQueueConversion(): Promise<void> {
+  if (state.isConverting || state.queue.length === 0) return;
+  let targets = state.queue.filter((item) => item.status !== "done");
+  if (targets.length === 0) {
+    targets = [...state.queue];
+  }
+  await convertItems(targets);
+}
+
+async function convertSingleItem(itemId: string): Promise<void> {
+  const item = state.queue.find((q) => q.id === itemId);
+  if (!item) return;
+  await convertItems([item]);
+}
+
+async function retryFailedItems(): Promise<void> {
+  const failed = state.queue.filter((item) => item.status === "error");
+  if (failed.length === 0) return;
+  await convertItems(failed);
+}
+
+function requestStopConversion(): void {
+  if (!state.isConverting || state.stopRequested) return;
+  state.stopRequested = true;
+  renderApp();
+  showToast("Arresto dopo il file corrente…");
 }
 
 function formatSizeDelta(inputBytes: number, outputBytes: number): string {
@@ -984,6 +1193,12 @@ function renderAdvancedPanel(): string {
       <div class="adv-field ${o.overwritePolicy !== "suffix" ? "is-dimmed" : ""}">
         <label class="adv-label" for="opt-suffix" data-tip="Testo aggiunto alla fine del nome file per non sovrascrivere l'originale (es. foto_converted.jpg).">Suffisso nome</label>
         <input id="opt-suffix" class="input-box" type="text" value="${escapeHtml(o.filenameSuffix)}" data-live-opt="filenameSuffix" placeholder="_converted" ${o.overwritePolicy !== "suffix" ? "disabled" : ""} />
+      </div>
+      <div class="adv-field" style="justify-content: center;">
+        <button type="button" class="switch-inline" data-action="toggle-opt" data-key="recursiveFolderImport">
+          <span class="adv-label" style="color: var(--text-primary);" data-tip="Quando importi o trascini una cartella, include anche tutti i file nelle sottocartelle (max 200 file).">Includi sottocartelle</span>
+          <span class="switch-track ${o.recursiveFolderImport ? "on" : ""}"></span>
+        </button>
       </div>
     `;
   } else if (state.advancedTab === "image") {
@@ -1299,6 +1514,14 @@ function renderListItem(item: QueueItem): string {
   );
   const st = renderStatusMeta(item);
   const openTargetPath = item.status === "done" && item.outputPath ? item.outputPath : item.file.path;
+  const missingEng =
+    item.status === "ready"
+      ? getMissingEngineFor(
+          item.file.detectedFormat || item.file.extension,
+          item.targetFormat,
+          item.file.category
+        )
+      : null;
 
   return `
     <article
@@ -1311,7 +1534,11 @@ function renderListItem(item: QueueItem): string {
       <div class="file-row-body">
         <div class="file-row-top">
           <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
-          <span class="file-status-text ${st.cls} tabular" data-progress-label="${item.id}">${escapeHtml(st.label)}</span>
+          ${
+            missingEng
+              ? `<button type="button" class="engine-warn-pill" data-action="toggle-engines" data-stop-prop="true" title="Motore ${escapeHtml(missingEng.name)} non rilevato — clicca per istruzioni">${ICONS.alert}<span>Richiede ${escapeHtml(missingEng.name)}</span></button>`
+              : `<span class="file-status-text ${st.cls} tabular" data-progress-label="${item.id}">${escapeHtml(st.label)}</span>`
+          }
         </div>
         <div class="file-progress-track">
           <div class="file-progress-fill ${st.barCls}" data-progress-bar="${item.id}" style="width: ${st.barWidth}%"></div>
@@ -1345,6 +1572,21 @@ function renderListItem(item: QueueItem): string {
         </button>
 
         <div class="row-mini-actions">
+          ${
+            item.status === "error"
+              ? `<button type="button" class="mini-icon-btn accent" data-action="retry-item" data-item-id="${item.id}" title="Riprova questo file" ${state.isConverting ? "disabled" : ""}>${ICONS.refresh}</button>`
+              : item.status === "ready"
+              ? `<button type="button" class="mini-icon-btn accent" data-action="convert-item" data-item-id="${item.id}" title="Converti solo questo file" ${state.isConverting ? "disabled" : ""}>${ICONS.play}</button>`
+              : ""
+          }
+          ${
+            item.status === "done" && item.outputPath
+              ? `<button type="button" class="mini-icon-btn accent" data-action="open-file" data-path="${escapeHtml(item.outputPath)}" title="Apri file convertito">${ICONS.openFile}</button>`
+              : ""
+          }
+          <button type="button" class="mini-icon-btn" data-action="duplicate-item" data-item-id="${item.id}" title="Duplica per convertire in un altro formato" ${state.isConverting ? "disabled" : ""}>
+            ${ICONS.copy}
+          </button>
           <button type="button" class="mini-icon-btn" data-action="focus-item-options" data-item-id="${item.id}" title="Opzioni avanzate">
             ${ICONS.sliders}
           </button>
@@ -1353,7 +1595,7 @@ function renderListItem(item: QueueItem): string {
               ? `<button type="button" class="mini-icon-btn" data-action="reveal-file" data-path="${escapeHtml(openTargetPath)}" title="${item.status === "done" ? "Mostra file convertito nella cartella" : "Mostra originale nella cartella"}">${ICONS.external}</button>`
               : ""
           }
-          <button type="button" class="mini-icon-btn danger" data-action="remove-item" data-item-id="${item.id}" title="Rimuovi" ${state.isConverting ? "disabled" : ""}>
+          <button type="button" class="mini-icon-btn danger" data-action="remove-item" data-item-id="${item.id}" title="Rimuovi (Canc)" ${state.isConverting ? "disabled" : ""}>
             ${ICONS.x}
           </button>
         </div>
@@ -1373,6 +1615,14 @@ function renderPermuteTile(item: QueueItem): string {
   );
   const st = renderStatusMeta(item);
   const openTargetPath = item.status === "done" && item.outputPath ? item.outputPath : item.file.path;
+  const missingEng =
+    item.status === "ready"
+      ? getMissingEngineFor(
+          item.file.detectedFormat || item.file.extension,
+          item.targetFormat,
+          item.file.category
+        )
+      : null;
 
   return `
     <article
@@ -1386,13 +1636,22 @@ function renderPermuteTile(item: QueueItem): string {
         <div>
           <div class="permute-head">
             <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
-            <button type="button" class="mini-icon-btn danger" data-action="remove-item" data-item-id="${item.id}" data-stop-prop="true" title="Rimuovi" ${state.isConverting ? "disabled" : ""}>
-              ${ICONS.x}
-            </button>
+            <div class="row-mini-actions" data-stop-prop="true">
+              <button type="button" class="mini-icon-btn" data-action="duplicate-item" data-item-id="${item.id}" title="Duplica per un altro formato" ${state.isConverting ? "disabled" : ""}>
+                ${ICONS.copy}
+              </button>
+              <button type="button" class="mini-icon-btn danger" data-action="remove-item" data-item-id="${item.id}" title="Rimuovi (Canc)" ${state.isConverting ? "disabled" : ""}>
+                ${ICONS.x}
+              </button>
+            </div>
           </div>
           <div class="file-row-bottom tabular" style="margin-top: 3px;">
             <span>${formatBytes(item.file.sizeBytes)} · ${escapeHtml(CATEGORY_META[item.file.category].shortLabel)}</span>
-            <span class="file-status-text ${st.cls}" data-progress-label="${item.id}">${escapeHtml(st.label)}</span>
+            ${
+              missingEng
+                ? `<button type="button" class="engine-warn-pill" data-action="toggle-engines" data-stop-prop="true" title="Motore ${escapeHtml(missingEng.name)} non rilevato">${ICONS.alert}<span>${escapeHtml(missingEng.name)}</span></button>`
+                : `<span class="file-status-text ${st.cls}" data-progress-label="${item.id}">${escapeHtml(st.label)}</span>`
+            }
           </div>
         </div>
 
@@ -1414,10 +1673,22 @@ function renderPermuteTile(item: QueueItem): string {
 
         <div class="permute-foot" data-stop-prop="true">
           <span class="src-ext-label">${escapeHtml(srcLabel)} →</span>
-          <div style="display: flex; align-items: center; gap: 6px;">
+          <div style="display: flex; align-items: center; gap: 4px;">
+            ${
+              item.status === "error"
+                ? `<button type="button" class="mini-icon-btn accent" data-action="retry-item" data-item-id="${item.id}" title="Riprova" ${state.isConverting ? "disabled" : ""}>${ICONS.refresh}</button>`
+                : item.status === "ready"
+                ? `<button type="button" class="mini-icon-btn accent" data-action="convert-item" data-item-id="${item.id}" title="Converti solo questo" ${state.isConverting ? "disabled" : ""}>${ICONS.play}</button>`
+                : ""
+            }
+            ${
+              item.status === "done" && item.outputPath
+                ? `<button type="button" class="mini-icon-btn accent" data-action="open-file" data-path="${escapeHtml(item.outputPath)}" title="Apri file convertito">${ICONS.openFile}</button>`
+                : ""
+            }
             ${
               item.status === "done" && openTargetPath
-                ? `<button type="button" class="mini-icon-btn" data-action="reveal-file" data-path="${escapeHtml(openTargetPath)}" title="Mostra file convertito">${ICONS.external}</button>`
+                ? `<button type="button" class="mini-icon-btn" data-action="reveal-file" data-path="${escapeHtml(openTargetPath)}" title="Mostra nella cartella">${ICONS.external}</button>`
                 : ""
             }
             <button
@@ -1446,6 +1717,44 @@ function renderMainPane(): string {
       ? state.options.customOutputDir
       : "Stessa cartella";
 
+  const readyCount = state.queue.filter(
+    (q) => q.status === "ready" || q.status === "queued" || q.status === "converting"
+  ).length;
+  const doneItems = state.queue.filter((q) => q.status === "done");
+  const doneCount = doneItems.length;
+  const errorCount = state.queue.filter((q) => q.status === "error").length;
+
+  const visibleItems = getVisibleQueueItems();
+  const showFilterBar = count > 0 && (doneCount > 0 || errorCount > 0);
+
+  const convertedDone = doneItems.filter(
+    (q) => !q.skipped && q.outputBytes !== undefined && q.file.sizeBytes > 0
+  );
+  const doneInputTotal = convertedDone.reduce((acc, q) => acc + q.file.sizeBytes, 0);
+  const doneOutputTotal = convertedDone.reduce(
+    (acc, q) => acc + (q.outputBytes ?? 0),
+    0
+  );
+  const aggregateDeltaHtml =
+    convertedDone.length > 0 && !state.isConverting
+      ? `<span class="footer-savings-pill tabular">${formatBytes(doneInputTotal)} → ${formatSizeDelta(doneInputTotal, doneOutputTotal)}</span>`
+      : "";
+
+  const pendingToConvert = state.queue.filter((q) => q.status !== "done").length;
+  const convertLabel = state.isConverting
+    ? state.batchProgress
+      ? `Conversione ${state.batchProgress.current} / ${state.batchProgress.total}…`
+      : "Conversione in corso…"
+    : count === 0
+      ? "Converti"
+      : pendingToConvert === 0
+        ? count === 1
+          ? "Riconverti 1 file"
+          : `Riconverti ${count} file`
+        : pendingToConvert === 1
+          ? "Converti 1 file"
+          : `Converti ${pendingToConvert} file`;
+
   return `
     <main class="fluent-pane">
       <header class="pane-header">
@@ -1464,7 +1773,7 @@ function renderMainPane(): string {
           ${
             count > 0
               ? `
-            <button type="button" class="subtle-pill-btn" data-action="open-batch-picker" title="Applica lo stesso formato a tutti i file compatibili">
+            <button type="button" class="subtle-pill-btn" data-action="open-batch-picker" title="Applica lo stesso formato a tutti i file compatibili" ${state.isConverting ? "disabled" : ""}>
               <span>Tutti in...</span>
               ${ICONS.chevronDown}
             </button>
@@ -1478,7 +1787,7 @@ function renderMainPane(): string {
               </button>
             </div>
 
-            <button type="button" class="mini-icon-btn danger" data-action="clear-queue" title="Svuota coda">
+            <button type="button" class="mini-icon-btn danger" data-action="clear-queue" title="Svuota coda (Ctrl+Shift+Backspace)" ${state.isConverting ? "disabled" : ""}>
               ${ICONS.trash}
             </button>
           `
@@ -1524,40 +1833,77 @@ function renderMainPane(): string {
             <span>Trascina qui altri file o cartelle per aggiungerli alla coda</span>
           </div>
 
-          <div class="${state.viewMode === "tiles" ? "queue-grid" : "queue-list"}">
-            ${state.queue
-              .map((item) =>
-                state.viewMode === "tiles"
-                  ? renderPermuteTile(item)
-                  : renderListItem(item)
-              )
-              .join("")}
-          </div>
+          ${
+            showFilterBar
+              ? `
+            <div class="queue-toolbar">
+              <div class="filter-pills" role="group" aria-label="Filtra coda">
+                <button type="button" class="filter-pill ${state.queueFilter === "all" ? "active" : ""}" data-action="set-filter" data-filter="all">Tutti <span class="tabular">${count}</span></button>
+                ${readyCount > 0 ? `<button type="button" class="filter-pill ${state.queueFilter === "ready" ? "active" : ""}" data-action="set-filter" data-filter="ready">Pronti <span class="tabular">${readyCount}</span></button>` : ""}
+                ${doneCount > 0 ? `<button type="button" class="filter-pill ok ${state.queueFilter === "done" ? "active" : ""}" data-action="set-filter" data-filter="done">Completati <span class="tabular">${doneCount}</span></button>` : ""}
+                ${errorCount > 0 ? `<button type="button" class="filter-pill err ${state.queueFilter === "error" ? "active" : ""}" data-action="set-filter" data-filter="error">Errori <span class="tabular">${errorCount}</span></button>` : ""}
+              </div>
+              <div class="queue-toolbar-actions">
+                ${
+                  errorCount > 0
+                    ? `<button type="button" class="toolbar-action-btn warn" data-action="retry-failed" ${state.isConverting ? "disabled" : ""}>${ICONS.refresh}<span>Riprova falliti (${errorCount})</span></button>`
+                    : ""
+                }
+                ${
+                  doneCount > 0
+                    ? `<button type="button" class="toolbar-action-btn" data-action="clear-done" ${state.isConverting ? "disabled" : ""}>${ICONS.check}<span>Rimuovi completati</span></button>`
+                    : ""
+                }
+              </div>
+            </div>
+          `
+              : ""
+          }
+
+          ${
+            visibleItems.length === 0
+              ? `<div class="queue-filter-empty">Nessun file in questa vista. <button type="button" class="link-btn" data-action="set-filter" data-filter="all">Mostra tutti</button></div>`
+              : `<div class="${state.viewMode === "tiles" ? "queue-grid" : "queue-list"}">
+                  ${visibleItems
+                    .map((item) =>
+                      state.viewMode === "tiles"
+                        ? renderPermuteTile(item)
+                        : renderListItem(item)
+                    )
+                    .join("")}
+                </div>`
+          }
         `
         }
       </div>
 
       <footer class="pane-footer">
-        <span class="footer-summary tabular" title="${escapeHtml(outSummary)}">
-          ${count} file · ${formatBytes(totalBytes)} · Output: <strong>${escapeHtml(outSummary)}</strong>
-        </span>
-        <button
-          type="button"
-          class="btn-fluent-primary"
-          data-action="start-conversion"
-          ${count === 0 || state.isConverting ? "disabled" : ""}
-        >
-          ${ICONS.bolt}
-          <span>${
+        <div class="footer-left">
+          <span class="footer-summary tabular" title="${escapeHtml(outSummary)}">
+            ${count} file · ${formatBytes(totalBytes)} · Output: <strong>${escapeHtml(outSummary)}</strong>
+          </span>
+          ${aggregateDeltaHtml}
+        </div>
+        <div class="footer-actions">
+          ${
             state.isConverting
-              ? "Conversione in corso…"
-              : count === 0
-                ? "Converti"
-                : count === 1
-                  ? "Converti 1 file"
-                  : `Converti ${count} file`
-          }</span>
-        </button>
+              ? `<button type="button" class="btn-fluent-danger" data-action="stop-conversion" ${state.stopRequested ? "disabled" : ""} title="Interrompe la coda al termine del file corrente">
+                  ${ICONS.stop}
+                  <span>${state.stopRequested ? "Arresto…" : "Ferma"}</span>
+                </button>`
+              : ""
+          }
+          <button
+            type="button"
+            class="btn-fluent-primary"
+            data-action="start-conversion"
+            title="Avvia conversione (Ctrl+Invio)"
+            ${count === 0 || state.isConverting ? "disabled" : ""}
+          >
+            ${ICONS.bolt}
+            <span>${escapeHtml(convertLabel)}</span>
+          </button>
+        </div>
       </footer>
     </main>
   `;
@@ -1576,20 +1922,33 @@ function renderEnginesPopover(): string {
         <span class="engines-os">${caps ? `${caps.os}/${caps.arch}` : "—"}</span>
       </div>
       ${engines
-        .map(
-          (eng) => `
+        .map((eng) => {
+          const installCmd = !eng.available ? getEngineInstallCommand(eng.id) : null;
+          return `
         <div class="engine-row">
           <div style="min-width: 0;">
             <div class="engine-name">${escapeHtml(eng.name)}</div>
             <div class="engine-sub">${escapeHtml(eng.version ?? eng.role)}</div>
           </div>
-          <span class="engine-status ${eng.available ? "ok" : ""}">
-            <span class="dot ${eng.available ? "" : "off"}"></span>
-            <span>${eng.available ? "Pronto" : "Opzionale"}</span>
-          </span>
+          ${
+            eng.available
+              ? `<span class="engine-status ok">
+                  <span class="dot"></span>
+                  <span>Pronto</span>
+                </span>`
+              : installCmd
+              ? `<button type="button" class="engine-install-btn" data-action="copy-engine-cmd" data-engine-id="${eng.id}" title="Copia comando: ${escapeHtml(installCmd)}">
+                  ${ICONS.copy}
+                  <span>Installa</span>
+                </button>`
+              : `<span class="engine-status">
+                  <span class="dot off"></span>
+                  <span>Opzionale</span>
+                </span>`
+          }
         </div>
-      `
-        )
+      `;
+        })
         .join("")}
     </div>
   `;
@@ -1663,20 +2022,30 @@ function renderFormatPickerListItems(): string {
     for (const fmt of list) {
       const isSelected = currentItem?.targetFormat === fmt.id;
       const isHighlighted = flatIdx === state.pickerHighlightIndex;
+      const srcFmt = currentItem
+        ? currentItem.file.detectedFormat || currentItem.file.extension
+        : "";
+      const srcCat = currentItem ? currentItem.file.category : fmt.category;
+      const missingEng = getMissingEngineFor(srcFmt, fmt.id, srcCat);
       html += `
         <button
           type="button"
-          class="popover-option ${isSelected ? "active" : ""} ${isHighlighted ? "highlighted" : ""}"
+          class="popover-option ${isSelected ? "active" : ""} ${isHighlighted ? "highlighted" : ""} ${missingEng ? "engine-missing" : ""}"
           data-action="choose-format"
           data-format-id="${fmt.id}"
           data-flat-idx="${flatIdx}"
         >
           <div style="min-width: 0; display: flex; flex-direction: column; gap: 1px;">
-            <div style="display: flex; align-items: center; gap: 6px;">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
               <span class="popover-code">${escapeHtml(fmt.label)}</span>
               ${
                 fmt.multiHopVia
                   ? `<span class="popover-hop">via ${escapeHtml(fmt.multiHopVia)}</span>`
+                  : ""
+              }
+              ${
+                missingEng
+                  ? `<span class="popover-warn" title="Motore ${escapeHtml(missingEng.name)} non installato">Richiede ${escapeHtml(missingEng.name)}</span>`
                   : ""
               }
             </div>
@@ -1843,12 +2212,51 @@ function setupEventListeners(): void {
       case "clear-queue":
         if (!state.isConverting) {
           state.queue = [];
+          state.queueFilter = "all";
           state.selectedItemId = null;
           state.activePresetId = null;
           renderApp();
           showToast("Coda svuotata");
         }
         break;
+      case "clear-done":
+        clearCompletedItems();
+        break;
+      case "retry-failed":
+        void retryFailedItems();
+        break;
+      case "convert-item":
+      case "retry-item": {
+        const itemId = actionEl.dataset.itemId;
+        if (itemId) void convertSingleItem(itemId);
+        break;
+      }
+      case "duplicate-item": {
+        const itemId = actionEl.dataset.itemId;
+        if (itemId) duplicateItem(itemId);
+        break;
+      }
+      case "open-file": {
+        const path = actionEl.dataset.path;
+        if (path) void openFileInOs(path);
+        break;
+      }
+      case "stop-conversion":
+        requestStopConversion();
+        break;
+      case "set-filter": {
+        const filter = actionEl.dataset.filter as QueueFilter | undefined;
+        if (filter) {
+          state.queueFilter = filter;
+          renderApp();
+        }
+        break;
+      }
+      case "copy-engine-cmd": {
+        const engId = actionEl.dataset.engineId;
+        if (engId) void copyInstallCommand(engId);
+        break;
+      }
       case "reveal-file": {
         const path = actionEl.dataset.path;
         if (path) void revealFileInOs(path);
@@ -2064,6 +2472,76 @@ function setupEventListeners(): void {
     if ((ev.ctrlKey || ev.metaKey) && ev.key === ",") {
       ev.preventDefault();
       state.advancedOpen = !state.advancedOpen;
+      renderApp();
+      return;
+    }
+
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      if (state.queue.length > 0 && !state.isConverting) {
+        ev.preventDefault();
+        void runQueueConversion();
+      }
+      return;
+    }
+
+    const activeEl = document.activeElement as HTMLElement | null;
+    const isTyping =
+      activeEl &&
+      (activeEl.tagName === "INPUT" ||
+        activeEl.tagName === "TEXTAREA" ||
+        activeEl.tagName === "SELECT" ||
+        activeEl.isContentEditable);
+    if (isTyping || state.enginesOpen) return;
+
+    if (
+      (ev.ctrlKey || ev.metaKey) &&
+      ev.shiftKey &&
+      ev.key === "Backspace" &&
+      !state.isConverting &&
+      state.queue.length > 0
+    ) {
+      ev.preventDefault();
+      state.queue = [];
+      state.queueFilter = "all";
+      state.selectedItemId = null;
+      state.activePresetId = null;
+      renderApp();
+      showToast("Coda svuotata");
+      return;
+    }
+
+    if (
+      (ev.key === "Delete" || ev.key === "Backspace") &&
+      !state.isConverting &&
+      state.selectedItemId
+    ) {
+      const visible = getVisibleQueueItems();
+      const idx = visible.findIndex((q) => q.id === state.selectedItemId);
+      if (idx !== -1) {
+        ev.preventDefault();
+        const removeId = state.selectedItemId;
+        state.queue = state.queue.filter((q) => q.id !== removeId);
+        const nextVisible = getVisibleQueueItems();
+        state.selectedItemId =
+          nextVisible[Math.min(idx, nextVisible.length - 1)]?.id ??
+          state.queue[0]?.id ??
+          null;
+        renderApp();
+      }
+      return;
+    }
+
+    if ((ev.key === "ArrowDown" || ev.key === "ArrowUp") && state.queue.length > 0) {
+      const visible = getVisibleQueueItems();
+      if (visible.length === 0) return;
+      ev.preventDefault();
+      const curIdx = visible.findIndex((q) => q.id === state.selectedItemId);
+      const delta = ev.key === "ArrowDown" ? 1 : -1;
+      const nextIdx =
+        curIdx === -1
+          ? 0
+          : (curIdx + delta + visible.length) % visible.length;
+      state.selectedItemId = visible[nextIdx].id;
       renderApp();
     }
   });

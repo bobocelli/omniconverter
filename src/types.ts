@@ -54,6 +54,7 @@ export interface AdvancedOptions {
   customOutputDir: string;
   overwritePolicy: "suffix" | "overwrite" | "skip";
   filenameSuffix: string;
+  recursiveFolderImport: boolean;
   // Image
   imageQuality: number;
   imageResizeMode: "original" | "maxWidth" | "scale";

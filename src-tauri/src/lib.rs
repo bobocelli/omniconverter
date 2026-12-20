@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::Emitter;
+use tauri_plugin_opener::OpenerExt;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -261,23 +262,34 @@ fn is_ignored_entry(path: &Path) -> bool {
     name.starts_with('.') || name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")
 }
 
+fn collect_dir_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_EXPANDED_FILES {
+            break;
+        }
+        let ep = entry.path();
+        if is_ignored_entry(&ep) {
+            continue;
+        }
+        if ep.is_file() {
+            out.push(ep);
+        } else if recursive && ep.is_dir() {
+            collect_dir_files(&ep, true, out);
+        }
+    }
+}
+
 #[tauri::command]
-fn inspect_files(paths: Vec<String>) -> Vec<FileInfo> {
+fn inspect_files(paths: Vec<String>, recursive: Option<bool>) -> Vec<FileInfo> {
+    let recurse = recursive.unwrap_or(false);
     let mut expanded: Vec<PathBuf> = Vec::new();
     for raw in paths {
         let p = PathBuf::from(&raw);
         if p.is_dir() {
-            if let Ok(entries) = fs::read_dir(&p) {
-                for entry in entries.flatten() {
-                    let ep = entry.path();
-                    if ep.is_file() && !is_ignored_entry(&ep) {
-                        expanded.push(ep);
-                        if expanded.len() >= MAX_EXPANDED_FILES {
-                            break;
-                        }
-                    }
-                }
-            }
+            collect_dir_files(&p, recurse, &mut expanded);
         } else {
             expanded.push(p);
         }
@@ -431,6 +443,17 @@ fn get_system_capabilities() -> SystemCapabilities {
 }
 
 #[tauri::command]
+fn open_file_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err("Il file selezionato non esiste più.".into());
+    }
+    app.opener()
+        .open_path(&path, None::<&str>)
+        .map_err(|e| format!("Impossibile aprire il file: {}", e))
+}
+
+#[tauri::command]
 fn reveal_in_folder(path: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
     if !target.exists() {
@@ -522,6 +545,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             inspect_files,
             get_system_capabilities,
+            open_file_path,
             reveal_in_folder,
             convert_file
         ])

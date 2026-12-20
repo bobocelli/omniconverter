@@ -84,6 +84,7 @@ export const DEFAULT_ADVANCED_OPTIONS: AdvancedOptions = {
   customOutputDir: "",
   overwritePolicy: "suffix",
   filenameSuffix: "_converted",
+  recursiveFolderImport: false,
   imageQuality: 85,
   imageResizeMode: "original",
   imageMaxWidth: 1920,
