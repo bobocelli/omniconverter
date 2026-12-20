@@ -31,6 +31,7 @@ import type {
 } from "./types";
 
 type AdvancedTab = "general" | "image" | "media" | "data";
+type AdvancedScope = "global" | "item";
 type QueueViewMode = "list" | "tiles";
 type QueueFilter = "all" | "ready" | "done" | "error";
 type UpdaterStatus =
@@ -97,6 +98,7 @@ interface AppState {
   presetModal: PresetModalState | null;
   advancedOpen: boolean;
   advancedTab: AdvancedTab;
+  advancedScope: AdvancedScope;
   options: AdvancedOptions;
   capabilities: SystemCapabilities | null;
   enginesOpen: boolean;
@@ -281,6 +283,7 @@ const state: AppState = {
   presetModal: null,
   advancedOpen: initialPrefs.advancedOpen,
   advancedTab: "image",
+  advancedScope: "global",
   options: initialPrefs.options,
   capabilities: null,
   enginesOpen: false,
@@ -357,6 +360,70 @@ function getSelectedOrFirstItem(): QueueItem | null {
     if (found) return found;
   }
   return state.queue[0] ?? null;
+}
+
+const GLOBAL_ONLY_OPTION_KEYS = new Set<keyof AdvancedOptions>([
+  "recursiveFolderImport",
+  "maxConcurrency",
+]);
+
+function getEffectiveOptions(item?: QueueItem | null): AdvancedOptions {
+  if (!item?.optionsOverride) return state.options;
+  return {
+    ...state.options,
+    ...item.optionsOverride,
+  };
+}
+
+function countItemOverrides(item?: QueueItem | null): number {
+  const ov = item?.optionsOverride;
+  if (!ov) return 0;
+  let count = 0;
+  for (const key of Object.keys(ov) as (keyof AdvancedOptions)[]) {
+    if (ov[key] === undefined) continue;
+    if (key === "customOutputDir" && ov.outputMode !== undefined) continue;
+    count++;
+  }
+  return count;
+}
+
+function isKeyOverridden(
+  item: QueueItem | null,
+  key: keyof AdvancedOptions
+): boolean {
+  return Boolean(item?.optionsOverride && item.optionsOverride[key] !== undefined);
+}
+
+function isItemScopeActive(): boolean {
+  return state.advancedScope === "item" && getSelectedOrFirstItem() !== null;
+}
+
+function setActiveOptionValue<K extends keyof AdvancedOptions>(
+  key: K,
+  value: AdvancedOptions[K]
+): void {
+  if (isItemScopeActive() && !GLOBAL_ONLY_OPTION_KEYS.has(key)) {
+    const focus = getSelectedOrFirstItem();
+    if (focus) {
+      if (!focus.optionsOverride) focus.optionsOverride = {};
+      focus.optionsOverride[key] = value;
+      return;
+    }
+  }
+  state.options[key] = value;
+}
+
+function clearItemOptionOverride(
+  item: QueueItem,
+  keys: (keyof AdvancedOptions)[]
+): void {
+  if (!item.optionsOverride) return;
+  for (const key of keys) {
+    delete item.optionsOverride[key];
+  }
+  if (Object.keys(item.optionsOverride).length === 0) {
+    delete item.optionsOverride;
+  }
 }
 
 function getEngineInstallCommand(engineId: string): string | null {
@@ -616,7 +683,7 @@ async function browseFolderToImport(): Promise<void> {
   }
 }
 
-async function pickOutputFolder(): Promise<void> {
+async function pickOutputFolder(scope: AdvancedScope = "global"): Promise<void> {
   if (!isTauriRuntime()) {
     showToast("Selettore cartella disponibile nell'app desktop");
     return;
@@ -628,10 +695,19 @@ async function pickOutputFolder(): Promise<void> {
       title: "Scegli cartella di output",
     });
     if (typeof selected === "string" && selected.length > 0) {
-      state.options.outputMode = "custom";
-      state.options.customOutputDir = selected;
-      renderApp();
-      showToast("Cartella di output aggiornata");
+      const focus = scope === "item" ? getSelectedOrFirstItem() : null;
+      if (focus) {
+        if (!focus.optionsOverride) focus.optionsOverride = {};
+        focus.optionsOverride.outputMode = "custom";
+        focus.optionsOverride.customOutputDir = selected;
+        renderApp();
+        showToast("Cartella di output aggiornata per questo file");
+      } else {
+        state.options.outputMode = "custom";
+        state.options.customOutputDir = selected;
+        renderApp();
+        showToast("Cartella di output aggiornata");
+      }
     }
   } catch (err) {
     showToast(`Errore selezione cartella: ${String(err)}`);
@@ -676,6 +752,7 @@ function duplicateItem(itemId: string): void {
     status: "ready",
     progress: 0,
     activePresetId: null,
+    optionsOverride: orig.optionsOverride ? { ...orig.optionsOverride } : undefined,
   };
   state.queue.splice(idx + 1, 0, clone);
   state.selectedItemId = clone.id;
@@ -694,6 +771,9 @@ function clearCompletedItems(): void {
     !state.queue.some((q) => q.id === state.selectedItemId)
   ) {
     state.selectedItemId = state.queue[0]?.id ?? null;
+  }
+  if (state.queue.length === 0) {
+    state.advancedScope = "global";
   }
   if (state.queueFilter === "done") {
     state.queueFilter = "all";
@@ -837,6 +917,7 @@ async function applyPreset(presetId: string): Promise<void> {
     for (const item of compatible) {
       item.targetFormat = preset.targetFormat;
       item.activePresetId = preset.id;
+      delete item.optionsOverride;
       item.status = "ready";
       item.progress = 0;
       item.errorMessage = undefined;
@@ -856,7 +937,11 @@ function getPresetTargetFormats(category: FileCategory): FormatOption[] {
 
 function createDraftFromOptions(fromCurrentState: boolean): PresetDraft {
   const focus = fromCurrentState ? getSelectedOrFirstItem() : null;
-  const srcOpts = fromCurrentState ? state.options : DEFAULT_ADVANCED_OPTIONS;
+  const srcOpts = fromCurrentState
+    ? isItemScopeActive()
+      ? getEffectiveOptions(focus)
+      : state.options
+    : DEFAULT_ADVANCED_OPTIONS;
   const focusCat =
     focus && PRESET_CATEGORIES.includes(focus.file.category)
       ? focus.file.category
@@ -1349,6 +1434,7 @@ async function convertItems(targets: QueueItem[]): Promise<void> {
       renderApp();
 
       try {
+        const eff = getEffectiveOptions(item);
         const result = await invoke<ConvertResult>("convert_file", {
           req: {
             itemId: item.id,
@@ -1357,24 +1443,24 @@ async function convertItems(targets: QueueItem[]): Promise<void> {
             targetFormat: item.targetFormat,
             category: item.file.category,
             options: {
-              outputMode: state.options.outputMode,
-              customOutputDir: state.options.customOutputDir,
-              overwritePolicy: state.options.overwritePolicy,
-              filenameSuffix: state.options.filenameSuffix,
-              imageQuality: state.options.imageQuality,
-              imageResizeMode: state.options.imageResizeMode,
-              imageMaxWidth: state.options.imageMaxWidth,
-              imageScalePercent: state.options.imageScalePercent,
-              stripMetadata: state.options.stripMetadata,
-              jpgBackground: state.options.jpgBackground,
-              videoPreset: state.options.videoPreset,
-              videoResolution: state.options.videoResolution,
-              videoTargetMb: state.options.videoTargetMb,
-              streamCopy: state.options.streamCopy,
-              audioBitrate: state.options.audioBitrate,
-              dataPrettyPrint: state.options.dataPrettyPrint,
-              csvDelimiter: state.options.csvDelimiter,
-              pdfCompression: state.options.pdfCompression,
+              outputMode: eff.outputMode,
+              customOutputDir: eff.customOutputDir,
+              overwritePolicy: eff.overwritePolicy,
+              filenameSuffix: eff.filenameSuffix,
+              imageQuality: eff.imageQuality,
+              imageResizeMode: eff.imageResizeMode,
+              imageMaxWidth: eff.imageMaxWidth,
+              imageScalePercent: eff.imageScalePercent,
+              stripMetadata: eff.stripMetadata,
+              jpgBackground: eff.jpgBackground,
+              videoPreset: eff.videoPreset,
+              videoResolution: eff.videoResolution,
+              videoTargetMb: eff.videoTargetMb,
+              streamCopy: eff.streamCopy,
+              audioBitrate: eff.audioBitrate,
+              dataPrettyPrint: eff.dataPrettyPrint,
+              csvDelimiter: eff.csvDelimiter,
+              pdfCompression: eff.pdfCompression,
             },
           },
         });
@@ -1805,14 +1891,28 @@ function renderUpdaterCard(): string {
 
 function renderAdvancedPanel(): string {
   if (!state.advancedOpen) return "";
-  const o = state.options;
   const focusItem = getSelectedOrFirstItem();
+  const itemScope = state.advancedScope === "item" && focusItem !== null;
+  const o = itemScope ? getEffectiveOptions(focusItem) : state.options;
+  const itemOverrideCount = focusItem ? countItemOverrides(focusItem) : 0;
+
+  const hasOv = (...keys: (keyof AdvancedOptions)[]): boolean =>
+    itemScope && keys.some((k) => isKeyOverridden(focusItem, k));
+
+  const ovCls = (...keys: (keyof AdvancedOptions)[]): string =>
+    hasOv(...keys) ? "is-overridden" : "";
+
+  const ovResetBtn = (keys: (keyof AdvancedOptions)[], label: string): string =>
+    hasOv(...keys)
+      ? `<button type="button" class="adv-ov-reset" data-action="clear-item-opt" data-keys="${keys.join(",")}" title="Ripristina ${escapeHtml(label)} al valore globale">${ICONS.x}</button>`
+      : "";
+
   const previewText = focusItem
     ? describePipeline(
         focusItem.file.detectedFormat,
         focusItem.targetFormat,
         focusItem.file.category,
-        o
+        getEffectiveOptions(focusItem)
       )
     : "Nessun file selezionato";
 
@@ -1829,31 +1929,14 @@ function renderAdvancedPanel(): string {
     const folderDisplay = o.customOutputDir
       ? o.customOutputDir.split(/[\\/]/).filter(Boolean).pop() ?? o.customOutputDir
       : "Scegli cartella…";
-    fieldsHtml = `
-      <div class="adv-field">
-        <span class="adv-label" data-tip="Salva il file convertito nella stessa cartella dell'originale oppure in una cartella scelta da te.">Destinazione</span>
-        <div class="segmented">
-          <button type="button" class="seg-btn ${o.outputMode === "same" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="same">Stessa</button>
-          <button type="button" class="seg-btn ${o.outputMode === "custom" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="custom">Scelta</button>
-        </div>
-        ${
-          o.outputMode === "custom"
-            ? `<button type="button" class="adv-folder-btn" data-action="pick-output-dir" title="${escapeHtml(o.customOutputDir || "Scegli cartella")}">${ICONS.folder} <span>${escapeHtml(folderDisplay)}</span></button>`
-            : ""
-        }
+    const globalOnlyFields = itemScope
+      ? `
+      <div class="adv-field adv-field-hint">
+        <span class="adv-label">Impostazioni di coda</span>
+        <span class="adv-hint">Conversioni parallele e importazione sottocartelle sono globali (passa a Globali per modificarle).</span>
       </div>
-      <div class="adv-field">
-        <span class="adv-label" data-tip="Sceglie cosa fare se esiste già un file con lo stesso nome: aggiungi suffisso, sovrascrivi o salta.">Se esiste già</span>
-        <div class="segmented">
-          <button type="button" class="seg-btn ${o.overwritePolicy === "suffix" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="suffix">Suffisso</button>
-          <button type="button" class="seg-btn ${o.overwritePolicy === "overwrite" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="overwrite">Sovrascr.</button>
-          <button type="button" class="seg-btn ${o.overwritePolicy === "skip" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="skip">Salta</button>
-        </div>
-      </div>
-      <div class="adv-field ${o.overwritePolicy !== "suffix" ? "is-dimmed" : ""}">
-        <label class="adv-label" for="opt-suffix" data-tip="Testo aggiunto alla fine del nome file per non sovrascrivere l'originale (es. foto_converted.jpg).">Suffisso nome</label>
-        <input id="opt-suffix" class="input-box" type="text" value="${escapeHtml(o.filenameSuffix)}" data-live-opt="filenameSuffix" placeholder="_converted" ${o.overwritePolicy !== "suffix" ? "disabled" : ""} />
-      </div>
+      `
+      : `
       <div class="adv-field">
         <span class="adv-label" data-tip="Numero di file convertiti contemporaneamente. Auto usa metà dei core CPU (tra 2 e 4 worker).">Conversioni parallele</span>
         <div class="segmented">
@@ -1870,20 +1953,63 @@ function renderAdvancedPanel(): string {
           <span class="switch-track ${o.recursiveFolderImport ? "on" : ""}"></span>
         </button>
       </div>
+      `;
+
+    fieldsHtml = `
+      <div class="adv-field ${ovCls("outputMode", "customOutputDir")}">
+        <div class="adv-field-head">
+          <span class="adv-label" data-tip="Salva il file convertito nella stessa cartella dell'originale oppure in una cartella scelta da te.">Destinazione</span>
+          ${ovResetBtn(["outputMode", "customOutputDir"], "Destinazione")}
+        </div>
+        <div class="segmented">
+          <button type="button" class="seg-btn ${o.outputMode === "same" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="same">Stessa</button>
+          <button type="button" class="seg-btn ${o.outputMode === "custom" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="custom">Scelta</button>
+        </div>
+        ${
+          o.outputMode === "custom"
+            ? `<button type="button" class="adv-folder-btn" data-action="pick-output-dir" data-scope="${itemScope ? "item" : "global"}" title="${escapeHtml(o.customOutputDir || "Scegli cartella")}">${ICONS.folder} <span>${escapeHtml(folderDisplay)}</span></button>`
+            : ""
+        }
+      </div>
+      <div class="adv-field ${ovCls("overwritePolicy")}">
+        <div class="adv-field-head">
+          <span class="adv-label" data-tip="Sceglie cosa fare se esiste già un file con lo stesso nome: aggiungi suffisso, sovrascrivi o salta.">Se esiste già</span>
+          ${ovResetBtn(["overwritePolicy"], "Se esiste già")}
+        </div>
+        <div class="segmented">
+          <button type="button" class="seg-btn ${o.overwritePolicy === "suffix" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="suffix">Suffisso</button>
+          <button type="button" class="seg-btn ${o.overwritePolicy === "overwrite" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="overwrite">Sovrascr.</button>
+          <button type="button" class="seg-btn ${o.overwritePolicy === "skip" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="skip">Salta</button>
+        </div>
+      </div>
+      <div class="adv-field ${o.overwritePolicy !== "suffix" ? "is-dimmed" : ""} ${ovCls("filenameSuffix")}">
+        <div class="adv-field-head">
+          <label class="adv-label" for="opt-suffix" data-tip="Testo aggiunto alla fine del nome file per non sovrascrivere l'originale (es. foto_converted.jpg).">Suffisso nome</label>
+          ${ovResetBtn(["filenameSuffix"], "Suffisso nome")}
+        </div>
+        <input id="opt-suffix" class="input-box" type="text" value="${escapeHtml(o.filenameSuffix)}" data-live-opt="filenameSuffix" placeholder="_converted" ${o.overwritePolicy !== "suffix" ? "disabled" : ""} />
+      </div>
+      ${globalOnlyFields}
     `;
   } else if (state.advancedTab === "image") {
     if (focusCat === "image" && targetFmt === "pdf") {
       fieldsHtml = `
-        <div class="adv-field">
-          <span class="adv-label" data-tip="No = qualità massima; Media = buon equilibrio; Forte = riduce molto il peso comprimendo l'immagine.">Compressione PDF</span>
+        <div class="adv-field ${ovCls("pdfCompression")}">
+          <div class="adv-field-head">
+            <span class="adv-label" data-tip="No = qualità massima; Media = buon equilibrio; Forte = riduce molto il peso comprimendo l'immagine.">Compressione PDF</span>
+            ${ovResetBtn(["pdfCompression"], "Compressione PDF")}
+          </div>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.pdfCompression === "none" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="none">No</button>
             <button type="button" class="seg-btn ${o.pdfCompression === "balanced" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="balanced">Media</button>
             <button type="button" class="seg-btn ${o.pdfCompression === "strong" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="strong">Forte</button>
           </div>
         </div>
-        <div class="adv-field">
-          <span class="adv-label" data-tip="Colore usato per riempire le aree trasparenti (es. PNG) quando esporti in PDF.">Sfondo trasparenze</span>
+        <div class="adv-field ${ovCls("jpgBackground")}">
+          <div class="adv-field-head">
+            <span class="adv-label" data-tip="Colore usato per riempire le aree trasparenti (es. PNG) quando esporti in PDF.">Sfondo trasparenze</span>
+            ${ovResetBtn(["jpgBackground"], "Sfondo trasparenze")}
+          </div>
           <div class="color-pick-row">
             <input type="color" class="color-swatch" value="${escapeHtml(o.jpgBackground)}" data-live-opt="jpgBackground" />
             <span class="adv-val tabular">${escapeHtml(o.jpgBackground.toUpperCase())}</span>
@@ -1903,10 +2029,13 @@ function renderAdvancedPanel(): string {
           </div>
         `
         : `
-          <div class="adv-field">
+          <div class="adv-field ${ovCls("imageQuality")}">
             <div class="adv-field-head">
               <label class="adv-label" for="opt-img-quality" data-tip="Più è alta, più l'immagine è nitida ma pesa di più. 80–85% è il miglior compromesso.">Qualità</label>
-              <span class="adv-val tabular" id="val-imageQuality">${o.imageQuality}%</span>
+              <div class="adv-field-head-right">
+                <span class="adv-val tabular" id="val-imageQuality">${o.imageQuality}%</span>
+                ${ovResetBtn(["imageQuality"], "Qualità")}
+              </div>
             </div>
             <input id="opt-img-quality" class="range-input" type="range" min="10" max="100" step="1" value="${o.imageQuality}" data-live-range="imageQuality" />
           </div>
@@ -1915,17 +2044,23 @@ function renderAdvancedPanel(): string {
       const resizeValueField =
         o.imageResizeMode === "maxWidth"
           ? `
-            <div class="adv-field">
-              <label class="adv-label" for="opt-img-maxw" data-tip="Ridimensiona l'immagine solo se supera questa larghezza, mantenendo le proporzioni.">Larghezza max (px)</label>
+            <div class="adv-field ${ovCls("imageMaxWidth")}">
+              <div class="adv-field-head">
+                <label class="adv-label" for="opt-img-maxw" data-tip="Ridimensiona l'immagine solo se supera questa larghezza, mantenendo le proporzioni.">Larghezza max (px)</label>
+                ${ovResetBtn(["imageMaxWidth"], "Larghezza max")}
+              </div>
               <input id="opt-img-maxw" class="input-box" type="number" min="32" max="16000" step="10" value="${o.imageMaxWidth}" data-live-number="imageMaxWidth" />
             </div>
           `
           : o.imageResizeMode === "scale"
           ? `
-            <div class="adv-field">
+            <div class="adv-field ${ovCls("imageScalePercent")}">
               <div class="adv-field-head">
                 <label class="adv-label" for="opt-img-scale" data-tip="Riduce o ingrandisce l'immagine in percentuale rispetto alle dimensioni originali.">Scala</label>
-                <span class="adv-val tabular" id="val-imageScalePercent">${o.imageScalePercent}%</span>
+                <div class="adv-field-head-right">
+                  <span class="adv-val tabular" id="val-imageScalePercent">${o.imageScalePercent}%</span>
+                  ${ovResetBtn(["imageScalePercent"], "Scala")}
+                </div>
               </div>
               <input id="opt-img-scale" class="range-input" type="range" min="10" max="200" step="5" value="${o.imageScalePercent}" data-live-range="imageScalePercent" />
             </div>
@@ -1935,8 +2070,11 @@ function renderAdvancedPanel(): string {
       const jpgBgField =
         targetFmt === "jpg"
           ? `
-            <div class="adv-field">
-              <span class="adv-label" data-tip="Colore usato per riempire le aree trasparenti (es. PNG o WebP) salvando in JPG.">Sfondo trasparenze</span>
+            <div class="adv-field ${ovCls("jpgBackground")}">
+              <div class="adv-field-head">
+                <span class="adv-label" data-tip="Colore usato per riempire le aree trasparenti (es. PNG o WebP) salvando in JPG.">Sfondo trasparenze</span>
+                ${ovResetBtn(["jpgBackground"], "Sfondo trasparenze")}
+              </div>
               <div class="color-pick-row">
                 <input type="color" class="color-swatch" value="${escapeHtml(o.jpgBackground)}" data-live-opt="jpgBackground" />
                 <span class="adv-val tabular">${escapeHtml(o.jpgBackground.toUpperCase())}</span>
@@ -1947,8 +2085,11 @@ function renderAdvancedPanel(): string {
 
       fieldsHtml = `
         ${qualityField}
-        <div class="adv-field">
-          <span class="adv-label" data-tip="Orig. non modifica la misura; Max px limita la larghezza; Scala % ridimensiona in percentuale.">Ridimensiona</span>
+        <div class="adv-field ${ovCls("imageResizeMode")}">
+          <div class="adv-field-head">
+            <span class="adv-label" data-tip="Orig. non modifica la misura; Max px limita la larghezza; Scala % ridimensiona in percentuale.">Ridimensiona</span>
+            ${ovResetBtn(["imageResizeMode", "imageMaxWidth", "imageScalePercent"], "Ridimensiona")}
+          </div>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.imageResizeMode === "original" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="original">Orig.</button>
             <button type="button" class="seg-btn ${o.imageResizeMode === "maxWidth" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="maxWidth">Max px</button>
@@ -1956,11 +2097,14 @@ function renderAdvancedPanel(): string {
           </div>
         </div>
         ${resizeValueField}
-        <div class="adv-field" style="justify-content: center;">
-          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
-            <span class="adv-label" style="color: var(--text-primary);" data-tip="Elimina dati nascosti come posizione GPS, modello fotocamera e data di scatto.">Rimuovi EXIF (Privacy)</span>
-            <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
-          </button>
+        <div class="adv-field ${ovCls("stripMetadata")}" style="justify-content: center;">
+          <div class="adv-switch-row">
+            <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
+              <span class="adv-label" style="color: var(--text-primary);" data-tip="Elimina dati nascosti come posizione GPS, modello fotocamera e data di scatto.">Rimuovi EXIF (Privacy)</span>
+              <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
+            </button>
+            ${ovResetBtn(["stripMetadata"], "Rimuovi EXIF")}
+          </div>
         </div>
         ${jpgBgField}
       `;
@@ -1968,10 +2112,13 @@ function renderAdvancedPanel(): string {
   } else if (state.advancedTab === "media") {
     if (isAudioLossy) {
       fieldsHtml = `
-        <div class="adv-field">
+        <div class="adv-field ${ovCls("audioBitrate")}">
           <div class="adv-field-head">
             <span class="adv-label" data-tip="Definisce la qualità audio: 128k leggero, 192k bilanciato, 256k alto, 320k qualità massima.">Qualità Audio (Bitrate)</span>
-            <span class="adv-val tabular">${o.audioBitrate}</span>
+            <div class="adv-field-head-right">
+              <span class="adv-val tabular">${o.audioBitrate}</span>
+              ${ovResetBtn(["audioBitrate"], "Bitrate Audio")}
+            </div>
           </div>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.audioBitrate === "128k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="128k">128k</button>
@@ -1980,11 +2127,14 @@ function renderAdvancedPanel(): string {
             <button type="button" class="seg-btn ${o.audioBitrate === "320k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="320k">320k</button>
           </div>
         </div>
-        <div class="adv-field" style="justify-content: center;">
-          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
-            <span class="adv-label" style="color: var(--text-primary);" data-tip="Rimuove tag interni come autore, titolo, commenti e info del dispositivo.">Rimuovi metadati / Tag</span>
-            <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
-          </button>
+        <div class="adv-field ${ovCls("stripMetadata")}" style="justify-content: center;">
+          <div class="adv-switch-row">
+            <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
+              <span class="adv-label" style="color: var(--text-primary);" data-tip="Rimuove tag interni come autore, titolo, commenti e info del dispositivo.">Rimuovi metadati / Tag</span>
+              <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
+            </button>
+            ${ovResetBtn(["stripMetadata"], "Rimuovi metadati")}
+          </div>
         </div>
         <div class="adv-field adv-field-hint">
           <span class="adv-label">Output solo audio (${targetFmt.toUpperCase()})</span>
@@ -1997,17 +2147,23 @@ function renderAdvancedPanel(): string {
           <span class="adv-label">Audio Lossless (${targetFmt.toUpperCase()})</span>
           <span class="adv-hint">Qualità originale senza perdita: nessun bitrate da comprimere.</span>
         </div>
-        <div class="adv-field" style="justify-content: center;">
-          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
-            <span class="adv-label" style="color: var(--text-primary);" data-tip="Rimuove tag interni come autore, titolo, commenti e info del dispositivo.">Rimuovi metadati / Tag</span>
-            <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
-          </button>
+        <div class="adv-field ${ovCls("stripMetadata")}" style="justify-content: center;">
+          <div class="adv-switch-row">
+            <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
+              <span class="adv-label" style="color: var(--text-primary);" data-tip="Rimuove tag interni come autore, titolo, commenti e info del dispositivo.">Rimuovi metadati / Tag</span>
+              <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
+            </button>
+            ${ovResetBtn(["stripMetadata"], "Rimuovi metadati")}
+          </div>
         </div>
       `;
     } else if (isGifTarget) {
       fieldsHtml = `
-        <div class="adv-field">
-          <label class="adv-label" for="opt-video-res" data-tip="Riduce le dimensioni della GIF per ottenere un file molto più leggero.">Risoluzione GIF</label>
+        <div class="adv-field ${ovCls("videoResolution")}">
+          <div class="adv-field-head">
+            <label class="adv-label" for="opt-video-res" data-tip="Riduce le dimensioni della GIF per ottenere un file molto più leggero.">Risoluzione GIF</label>
+            ${ovResetBtn(["videoResolution"], "Risoluzione GIF")}
+          </div>
           <select id="opt-video-res" class="select-box" data-select-opt="videoResolution">
             <option value="original" ${o.videoResolution === "original" ? "selected" : ""}>Originale (max 720px)</option>
             <option value="1080p" ${o.videoResolution === "1080p" ? "selected" : ""}>1080p</option>
@@ -2024,16 +2180,22 @@ function renderAdvancedPanel(): string {
       const dim = o.streamCopy ? "is-dimmed" : "";
       const dis = o.streamCopy ? "disabled" : "";
       fieldsHtml = `
-        <div class="adv-field ${dim}">
-          <span class="adv-label" data-tip="Veloce = conversione rapida; Bilanc. = compromesso ideale; Qualità = compressione più precisa.">Profilo FFmpeg</span>
+        <div class="adv-field ${dim} ${ovCls("videoPreset")}">
+          <div class="adv-field-head">
+            <span class="adv-label" data-tip="Veloce = conversione rapida; Bilanc. = compromesso ideale; Qualità = compressione più precisa.">Profilo FFmpeg</span>
+            ${ovResetBtn(["videoPreset"], "Profilo FFmpeg")}
+          </div>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.videoPreset === "fast" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="fast" ${dis}>Veloce</button>
             <button type="button" class="seg-btn ${o.videoPreset === "balanced" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="balanced" ${dis}>Bilanc.</button>
             <button type="button" class="seg-btn ${o.videoPreset === "quality" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="quality" ${dis}>Qualità</button>
           </div>
         </div>
-        <div class="adv-field ${dim}">
-          <label class="adv-label" for="opt-video-res" data-tip="Scala il video alla risoluzione scelta mantenendo le proporzioni. Originale non ridimensiona.">Risoluzione</label>
+        <div class="adv-field ${dim} ${ovCls("videoResolution")}">
+          <div class="adv-field-head">
+            <label class="adv-label" for="opt-video-res" data-tip="Scala il video alla risoluzione scelta mantenendo le proporzioni. Originale non ridimensiona.">Risoluzione</label>
+            ${ovResetBtn(["videoResolution"], "Risoluzione")}
+          </div>
           <select id="opt-video-res" class="select-box" data-select-opt="videoResolution" ${dis}>
             <option value="original" ${o.videoResolution === "original" ? "selected" : ""}>Originale</option>
             <option value="2160p" ${o.videoResolution === "2160p" ? "selected" : ""}>4K (2160p)</option>
@@ -2042,10 +2204,13 @@ function renderAdvancedPanel(): string {
             <option value="480p" ${o.videoResolution === "480p" ? "selected" : ""}>480p</option>
           </select>
         </div>
-        <div class="adv-field ${dim}">
+        <div class="adv-field ${dim} ${ovCls("audioBitrate")}">
           <div class="adv-field-head">
             <span class="adv-label" data-tip="Qualità della traccia audio del video: 128k leggero, 192k bilanciato, 320k massimo.">Bitrate Audio</span>
-            <span class="adv-val tabular">${o.audioBitrate}</span>
+            <div class="adv-field-head-right">
+              <span class="adv-val tabular">${o.audioBitrate}</span>
+              ${ovResetBtn(["audioBitrate"], "Bitrate Audio")}
+            </div>
           </div>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.audioBitrate === "128k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="128k" ${dis}>128k</button>
@@ -2054,35 +2219,50 @@ function renderAdvancedPanel(): string {
             <button type="button" class="seg-btn ${o.audioBitrate === "320k" ? "active" : ""}" data-action="set-opt" data-key="audioBitrate" data-value="320k" ${dis}>320k</button>
           </div>
         </div>
-        <div class="adv-field ${dim}">
-          <label class="adv-label" for="opt-target-mb" data-tip="Calcola automaticamente il bitrate per restare sotto questo peso (es. 9.5 MB per Discord).">Limite dimensione (MB)</label>
+        <div class="adv-field ${dim} ${ovCls("videoTargetMb")}">
+          <div class="adv-field-head">
+            <label class="adv-label" for="opt-target-mb" data-tip="Calcola automaticamente il bitrate per restare sotto questo peso (es. 9.5 MB per Discord).">Limite dimensione (MB)</label>
+            ${ovResetBtn(["videoTargetMb"], "Limite dimensione")}
+          </div>
           <input id="opt-target-mb" class="input-box" type="number" min="1" max="4096" step="0.5" placeholder="Max MB (es. 9.5)" value="${o.videoTargetMb ?? ""}" data-live-nullable-number="videoTargetMb" ${dis} />
         </div>
-        <div class="adv-field" style="justify-content: center;">
-          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="streamCopy">
-            <span class="adv-label" style="color: var(--text-primary);" data-tip="Cambia solo il contenitore (es. MKV → MP4) senza ricodificare: istantaneo e senza perdita di qualità.">Copia diretta (Remux)</span>
-            <span class="switch-track ${o.streamCopy ? "on" : ""}"></span>
-          </button>
+        <div class="adv-field ${ovCls("streamCopy")}" style="justify-content: center;">
+          <div class="adv-switch-row">
+            <button type="button" class="switch-inline" data-action="toggle-opt" data-key="streamCopy">
+              <span class="adv-label" style="color: var(--text-primary);" data-tip="Cambia solo il contenitore (es. MKV → MP4) senza ricodificare: istantaneo e senza perdita di qualità.">Copia diretta (Remux)</span>
+              <span class="switch-track ${o.streamCopy ? "on" : ""}"></span>
+            </button>
+            ${ovResetBtn(["streamCopy"], "Copia diretta")}
+          </div>
         </div>
-        <div class="adv-field" style="justify-content: center;">
-          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
-            <span class="adv-label" style="color: var(--text-primary);" data-tip="Rimuove tag interni, commenti e dati del dispositivo dal file video.">Rimuovi metadati</span>
-            <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
-          </button>
+        <div class="adv-field ${ovCls("stripMetadata")}" style="justify-content: center;">
+          <div class="adv-switch-row">
+            <button type="button" class="switch-inline" data-action="toggle-opt" data-key="stripMetadata">
+              <span class="adv-label" style="color: var(--text-primary);" data-tip="Rimuove tag interni, commenti e dati del dispositivo dal file video.">Rimuovi metadati</span>
+              <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
+            </button>
+            ${ovResetBtn(["stripMetadata"], "Rimuovi metadati")}
+          </div>
         </div>
       `;
     }
   } else {
     if (focusCat === "data") {
       fieldsHtml = `
-        <div class="adv-field" style="justify-content: center;">
-          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="dataPrettyPrint">
-            <span class="adv-label" style="color: var(--text-primary);" data-tip="Formatta il file con rientri leggibili. Disattivalo per un output compatto.">Pretty-Print JSON/YAML</span>
-            <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
-          </button>
+        <div class="adv-field ${ovCls("dataPrettyPrint")}" style="justify-content: center;">
+          <div class="adv-switch-row">
+            <button type="button" class="switch-inline" data-action="toggle-opt" data-key="dataPrettyPrint">
+              <span class="adv-label" style="color: var(--text-primary);" data-tip="Formatta il file con rientri leggibili. Disattivalo per un output compatto.">Pretty-Print JSON/YAML</span>
+              <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
+            </button>
+            ${ovResetBtn(["dataPrettyPrint"], "Pretty-Print")}
+          </div>
         </div>
-        <div class="adv-field">
-          <span class="adv-label" data-tip="Carattere che separa le colonne: virgola (standard), punto e virgola (Excel italiano) o Tab.">Separatore CSV</span>
+        <div class="adv-field ${ovCls("csvDelimiter")}">
+          <div class="adv-field-head">
+            <span class="adv-label" data-tip="Carattere che separa le colonne: virgola (standard), punto e virgola (Excel italiano) o Tab.">Separatore CSV</span>
+            ${ovResetBtn(["csvDelimiter"], "Separatore CSV")}
+          </div>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.csvDelimiter === "," ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=",">,</button>
             <button type="button" class="seg-btn ${o.csvDelimiter === ";" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=";">;</button>
@@ -2106,22 +2286,31 @@ function renderAdvancedPanel(): string {
       `;
     } else {
       fieldsHtml = `
-        <div class="adv-field" style="justify-content: center;">
-          <button type="button" class="switch-inline" data-action="toggle-opt" data-key="dataPrettyPrint">
-            <span class="adv-label" style="color: var(--text-primary);" data-tip="Formatta il file con rientri leggibili. Disattivalo per un output compatto.">Pretty-Print JSON/YAML</span>
-            <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
-          </button>
+        <div class="adv-field ${ovCls("dataPrettyPrint")}" style="justify-content: center;">
+          <div class="adv-switch-row">
+            <button type="button" class="switch-inline" data-action="toggle-opt" data-key="dataPrettyPrint">
+              <span class="adv-label" style="color: var(--text-primary);" data-tip="Formatta il file con rientri leggibili. Disattivalo per un output compatto.">Pretty-Print JSON/YAML</span>
+              <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
+            </button>
+            ${ovResetBtn(["dataPrettyPrint"], "Pretty-Print")}
+          </div>
         </div>
-        <div class="adv-field">
-          <span class="adv-label" data-tip="Carattere che separa le colonne: virgola (standard), punto e virgola (Excel italiano) o Tab.">Separatore CSV</span>
+        <div class="adv-field ${ovCls("csvDelimiter")}">
+          <div class="adv-field-head">
+            <span class="adv-label" data-tip="Carattere che separa le colonne: virgola (standard), punto e virgola (Excel italiano) o Tab.">Separatore CSV</span>
+            ${ovResetBtn(["csvDelimiter"], "Separatore CSV")}
+          </div>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.csvDelimiter === "," ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=",">,</button>
             <button type="button" class="seg-btn ${o.csvDelimiter === ";" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=";">;</button>
             <button type="button" class="seg-btn ${o.csvDelimiter === "\t" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value="\t">Tab</button>
           </div>
         </div>
-        <div class="adv-field">
-          <span class="adv-label" data-tip="No = qualità massima; Media = buon equilibrio; Forte = riduce molto il peso del PDF.">Compressione PDF</span>
+        <div class="adv-field ${ovCls("pdfCompression")}">
+          <div class="adv-field-head">
+            <span class="adv-label" data-tip="No = qualità massima; Media = buon equilibrio; Forte = riduce molto il peso del PDF.">Compressione PDF</span>
+            ${ovResetBtn(["pdfCompression"], "Compressione PDF")}
+          </div>
           <div class="segmented">
             <button type="button" class="seg-btn ${o.pdfCompression === "none" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="none">No</button>
             <button type="button" class="seg-btn ${o.pdfCompression === "balanced" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="balanced">Media</button>
@@ -2132,9 +2321,37 @@ function renderAdvancedPanel(): string {
     }
   }
 
+  const scopeBarHtml = focusItem
+    ? `
+      <div class="adv-scope-bar">
+        <div class="adv-scope-switch" role="group" aria-label="Ambito opzioni avanzate">
+          <button type="button" class="adv-scope-btn ${!itemScope ? "active" : ""}" data-action="set-adv-scope" data-scope="global">
+            Globali
+          </button>
+          <button type="button" class="adv-scope-btn ${itemScope ? "active" : ""}" data-action="set-adv-scope" data-scope="item" title="${escapeHtml(focusItem.file.name)}">
+            <span>Solo:</span>
+            <span class="adv-scope-name">${escapeHtml(focusItem.file.name)}</span>
+            ${itemOverrideCount > 0 ? `<span class="adv-scope-badge tabular">${itemOverrideCount}</span>` : ""}
+          </button>
+        </div>
+        <span class="adv-scope-hint">
+          ${
+            itemScope
+              ? itemOverrideCount > 0
+                ? `${itemOverrideCount} ${itemOverrideCount === 1 ? "opzione personalizzata" : "opzioni personalizzate"} per questo file`
+                : "Eredita le opzioni globali · modifica per personalizzare"
+              : "Applica a tutti i file senza override"
+          }
+        </span>
+      </div>
+    `
+    : "";
+
   return `
     <div class="adv-panel-wrap">
-      <section class="adv-panel" aria-label="Opzioni avanzate">
+      <section class="adv-panel ${itemScope ? "is-item-scope" : ""}" aria-label="Opzioni avanzate">
+        ${scopeBarHtml}
+
         <div class="adv-top-bar">
           <div class="adv-tabs">
             <button type="button" class="adv-tab ${state.advancedTab === "image" ? "active" : ""}" data-action="set-adv-tab" data-tab="image">Immagini</button>
@@ -2143,11 +2360,13 @@ function renderAdvancedPanel(): string {
             <button type="button" class="adv-tab ${state.advancedTab === "general" ? "active" : ""}" data-action="set-adv-tab" data-tab="general">Output</button>
           </div>
           <div class="adv-top-actions">
-            <button type="button" class="link-btn accent" data-action="save-current-as-preset" title="Salva le opzioni correnti come preset personalizzato">
+            <button type="button" class="link-btn accent" data-action="save-current-as-preset" title="${itemScope ? "Salva le opzioni effettive di questo file come preset" : "Salva le opzioni correnti come preset personalizzato"}">
               ${ICONS.bookmark}
               <span>Salva preset</span>
             </button>
-            <button type="button" class="link-btn" data-action="reset-options">Ripristina</button>
+            <button type="button" class="link-btn" data-action="reset-options" ${itemScope && itemOverrideCount === 0 ? "disabled" : ""}>
+              ${itemScope ? "Usa globali" : "Ripristina"}
+            </button>
           </div>
         </div>
 
@@ -2182,11 +2401,13 @@ function renderFileThumb(item: QueueItem, large: boolean): string {
 function renderListItem(item: QueueItem): string {
   const isSelected = state.selectedItemId === item.id;
   const srcLabel = (item.file.detectedFormat || item.file.extension || "?").toUpperCase();
+  const effOptions = getEffectiveOptions(item);
+  const ovCount = countItemOverrides(item);
   const pipelineSummary = describePipeline(
     item.file.detectedFormat,
     item.targetFormat,
     item.file.category,
-    state.options
+    effOptions
   );
   const st = renderStatusMeta(item);
   const openTargetPath = item.status === "done" && item.outputPath ? item.outputPath : item.file.path;
@@ -2211,6 +2432,11 @@ function renderListItem(item: QueueItem): string {
         <div class="file-row-top">
           <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
           ${
+            ovCount > 0
+              ? `<button type="button" class="item-override-pill tabular" data-action="focus-item-options" data-item-id="${item.id}" data-stop-prop="true" title="Questo file ha ${ovCount} ${ovCount === 1 ? "opzione personalizzata" : "opzioni personalizzate"} — clicca per modificare">${ICONS.sliders}<span>${ovCount} pers.</span></button>`
+              : ""
+          }
+          ${
             missingEng
               ? `<button type="button" class="engine-warn-pill" data-action="toggle-engines" data-stop-prop="true" title="Motore ${escapeHtml(missingEng.name)} non rilevato — clicca per istruzioni">${ICONS.alert}<span>Richiede ${escapeHtml(missingEng.name)}</span></button>`
               : `<span class="file-status-text ${st.cls} tabular" data-progress-label="${item.id}">${escapeHtml(st.label)}</span>`
@@ -2228,7 +2454,7 @@ function renderListItem(item: QueueItem): string {
                     ? `${formatBytes(item.file.sizeBytes)} → <span class="file-saved-pill">${formatSizeDelta(item.file.sizeBytes, item.outputBytes)}</span>`
                     : formatBytes(item.file.sizeBytes)
                 }</span>
-                <span class="file-row-pipeline" title="${escapeHtml(item.outputPath ?? pipelineSummary)}">${escapeHtml(pipelineSummary)}</span>
+                <span class="file-row-pipeline" data-item-pipeline="${item.id}" title="${escapeHtml(item.outputPath ?? pipelineSummary)}">${escapeHtml(pipelineSummary)}</span>
               </div>`
         }
       </div>
@@ -2265,7 +2491,7 @@ function renderListItem(item: QueueItem): string {
           <button type="button" class="mini-icon-btn" data-action="duplicate-item" data-item-id="${item.id}" title="Duplica per convertire in un altro formato" ${state.isConverting ? "disabled" : ""}>
             ${ICONS.copy}
           </button>
-          <button type="button" class="mini-icon-btn" data-action="focus-item-options" data-item-id="${item.id}" title="Opzioni avanzate">
+          <button type="button" class="mini-icon-btn ${ovCount > 0 ? "accent has-override" : ""}" data-action="focus-item-options" data-item-id="${item.id}" title="${ovCount > 0 ? `Opzioni personalizzate (${ovCount})` : "Personalizza opzioni per questo file"}">
             ${ICONS.sliders}
           </button>
           ${
@@ -2285,11 +2511,13 @@ function renderListItem(item: QueueItem): string {
 function renderPermuteTile(item: QueueItem): string {
   const isSelected = state.selectedItemId === item.id;
   const srcLabel = (item.file.detectedFormat || item.file.extension || "?").toUpperCase();
+  const effOptions = getEffectiveOptions(item);
+  const ovCount = countItemOverrides(item);
   const pipelineSummary = describePipeline(
     item.file.detectedFormat,
     item.targetFormat,
     item.file.category,
-    state.options
+    effOptions
   );
   const st = renderStatusMeta(item);
   const openTargetPath = item.status === "done" && item.outputPath ? item.outputPath : item.file.path;
@@ -2315,6 +2543,9 @@ function renderPermuteTile(item: QueueItem): string {
           <div class="permute-head">
             <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
             <div class="row-mini-actions" data-stop-prop="true">
+              <button type="button" class="mini-icon-btn ${ovCount > 0 ? "accent has-override" : ""}" data-action="focus-item-options" data-item-id="${item.id}" title="${ovCount > 0 ? `Opzioni personalizzate (${ovCount})` : "Personalizza opzioni per questo file"}">
+                ${ICONS.sliders}
+              </button>
               <button type="button" class="mini-icon-btn" data-action="duplicate-item" data-item-id="${item.id}" title="Duplica per un altro formato" ${state.isConverting ? "disabled" : ""}>
                 ${ICONS.copy}
               </button>
@@ -2325,6 +2556,11 @@ function renderPermuteTile(item: QueueItem): string {
           </div>
           <div class="file-row-bottom tabular" style="margin-top: 3px;">
             <span>${formatBytes(item.file.sizeBytes)} · ${escapeHtml(CATEGORY_META[item.file.category].shortLabel)}</span>
+            ${
+              ovCount > 0
+                ? `<button type="button" class="item-override-pill tabular" data-action="focus-item-options" data-item-id="${item.id}" data-stop-prop="true" title="Questo file ha ${ovCount} ${ovCount === 1 ? "opzione personalizzata" : "opzioni personalizzate"}">${ovCount} pers.</button>`
+                : ""
+            }
             ${
               missingEng
                 ? `<button type="button" class="engine-warn-pill" data-action="toggle-engines" data-stop-prop="true" title="Motore ${escapeHtml(missingEng.name)} non rilevato">${ICONS.alert}<span>${escapeHtml(missingEng.name)}</span></button>`
@@ -2340,7 +2576,7 @@ function renderPermuteTile(item: QueueItem): string {
         ${
           item.status === "error" && item.errorMessage
             ? `<div class="file-error-line" title="${escapeHtml(item.errorMessage)}">${escapeHtml(item.errorMessage)}</div>`
-            : `<div class="file-row-pipeline" style="font-size: 11px; color: var(--text-secondary);" title="${escapeHtml(pipelineSummary)}">
+            : `<div class="file-row-pipeline" data-item-pipeline="${item.id}" style="font-size: 11px; color: var(--text-secondary);" title="${escapeHtml(pipelineSummary)}">
                 ${
                   item.status === "done" && item.outputBytes !== undefined
                     ? `<span class="file-saved-pill">${formatSizeDelta(item.file.sizeBytes, item.outputBytes)}</span>`
@@ -3410,15 +3646,26 @@ function renderApp(): void {
 
 function updateLivePipelinePreview(): void {
   persistPrefsIfChanged();
-  const el = document.getElementById("pipeline-preview-live");
   const focusItem = getSelectedOrFirstItem();
-  if (el && focusItem) {
-    el.textContent = describePipeline(
-      focusItem.file.detectedFormat,
-      focusItem.targetFormat,
-      focusItem.file.category,
-      state.options
+  if (!focusItem) return;
+  const summary = describePipeline(
+    focusItem.file.detectedFormat,
+    focusItem.targetFormat,
+    focusItem.file.category,
+    getEffectiveOptions(focusItem)
+  );
+  const el = document.getElementById("pipeline-preview-live");
+  if (el) {
+    el.textContent = summary;
+  }
+  if (focusItem.status !== "done") {
+    const rowEl = document.querySelector<HTMLElement>(
+      `[data-item-pipeline="${focusItem.id}"]`
     );
+    if (rowEl) {
+      rowEl.textContent = summary;
+      rowEl.title = summary;
+    }
   }
 }
 
@@ -3467,9 +3714,12 @@ function setupEventListeners(): void {
       case "browse-folder":
         void browseFolderToImport();
         break;
-      case "pick-output-dir":
-        void pickOutputFolder();
+      case "pick-output-dir": {
+        const scope =
+          actionEl.dataset.scope === "item" ? "item" : "global";
+        void pickOutputFolder(scope);
         break;
+      }
       case "check-updates":
         void checkForAppUpdates(true);
         break;
@@ -3532,6 +3782,12 @@ function setupEventListeners(): void {
         const itemId = actionEl.dataset.itemId;
         if (itemId && state.selectedItemId !== itemId) {
           state.selectedItemId = itemId;
+          if (state.advancedScope === "item" && state.advancedTab !== "general") {
+            const clicked = state.queue.find((q) => q.id === itemId);
+            if (clicked) {
+              state.advancedTab = tabForCategory(clicked.file.category);
+            }
+          }
           renderApp();
         }
         break;
@@ -3543,6 +3799,9 @@ function setupEventListeners(): void {
           if (state.selectedItemId === itemId) {
             state.selectedItemId = state.queue[0]?.id ?? null;
           }
+          if (state.queue.length === 0) {
+            state.advancedScope = "global";
+          }
           renderApp();
         }
         break;
@@ -3553,6 +3812,7 @@ function setupEventListeners(): void {
           state.queueFilter = "all";
           state.selectedItemId = null;
           state.activePresetId = null;
+          state.advancedScope = "global";
           renderApp();
           showToast("Coda svuotata");
         }
@@ -3610,6 +3870,7 @@ function setupEventListeners(): void {
         const item = state.queue.find((q) => q.id === itemId);
         if (item) {
           state.selectedItemId = item.id;
+          state.advancedScope = "item";
           state.advancedTab = tabForCategory(item.file.category);
           state.advancedOpen = true;
           renderApp();
@@ -3658,11 +3919,38 @@ function setupEventListeners(): void {
         }
         break;
       }
+      case "set-adv-scope": {
+        const scope = actionEl.dataset.scope as AdvancedScope | undefined;
+        if (scope === "global" || scope === "item") {
+          state.advancedScope = scope;
+          if (scope === "item" && state.advancedTab !== "general") {
+            const focus = getSelectedOrFirstItem();
+            if (focus) {
+              state.advancedTab = tabForCategory(focus.file.category);
+            }
+          }
+          renderApp();
+        }
+        break;
+      }
+      case "clear-item-opt": {
+        const rawKeys = actionEl.dataset.keys;
+        const focus = getSelectedOrFirstItem();
+        if (rawKeys && focus) {
+          const keys = rawKeys
+            .split(",")
+            .map((k) => k.trim())
+            .filter(Boolean) as (keyof AdvancedOptions)[];
+          clearItemOptionOverride(focus, keys);
+          renderApp();
+        }
+        break;
+      }
       case "set-opt": {
         const key = actionEl.dataset.key as keyof AdvancedOptions | undefined;
         const val = actionEl.dataset.value;
         if (key && val !== undefined) {
-          (state.options as unknown as Record<string, unknown>)[key] = val;
+          setActiveOptionValue(key, val as AdvancedOptions[typeof key]);
           renderApp();
         }
         break;
@@ -3673,7 +3961,7 @@ function setupEventListeners(): void {
         if (key && val !== undefined) {
           const parsed = Number(val);
           if (Number.isFinite(parsed)) {
-            (state.options as unknown as Record<string, unknown>)[key] = parsed;
+            setActiveOptionValue(key, parsed as AdvancedOptions[typeof key]);
             renderApp();
           }
         }
@@ -3682,17 +3970,30 @@ function setupEventListeners(): void {
       case "toggle-opt": {
         const key = actionEl.dataset.key as keyof AdvancedOptions | undefined;
         if (key) {
-          const cur = Boolean(state.options[key]);
-          (state.options as unknown as Record<string, unknown>)[key] = !cur;
+          const currentOpts =
+            isItemScopeActive() && !GLOBAL_ONLY_OPTION_KEYS.has(key)
+              ? getEffectiveOptions(getSelectedOrFirstItem())
+              : state.options;
+          const cur = Boolean(currentOpts[key]);
+          setActiveOptionValue(key, (!cur) as AdvancedOptions[typeof key]);
           renderApp();
         }
         break;
       }
       case "reset-options":
-        state.options = { ...DEFAULT_ADVANCED_OPTIONS };
-        state.activePresetId = null;
-        renderApp();
-        showToast("Opzioni ripristinate");
+        if (isItemScopeActive()) {
+          const focus = getSelectedOrFirstItem();
+          if (focus && focus.optionsOverride) {
+            delete focus.optionsOverride;
+            renderApp();
+            showToast("Opzioni del file ripristinate ai valori globali");
+          }
+        } else {
+          state.options = { ...DEFAULT_ADVANCED_OPTIONS };
+          state.activePresetId = null;
+          renderApp();
+          showToast("Opzioni globali ripristinate");
+        }
         break;
       case "start-conversion":
         void runQueueConversion();
@@ -3715,7 +4016,7 @@ function setupEventListeners(): void {
     const rangeKey = target.dataset.liveRange as keyof AdvancedOptions | undefined;
     if (rangeKey) {
       const num = Number(target.value);
-      (state.options as unknown as Record<string, unknown>)[rangeKey] = num;
+      setActiveOptionValue(rangeKey, num as AdvancedOptions[typeof rangeKey]);
       const valEl = document.getElementById(`val-${rangeKey}`);
       if (valEl) valEl.textContent = `${num}%`;
       updateLivePipelinePreview();
@@ -3726,7 +4027,10 @@ function setupEventListeners(): void {
     if (numKey) {
       const parsed = Number(target.value);
       if (Number.isFinite(parsed) && parsed > 0) {
-        (state.options as unknown as Record<string, unknown>)[numKey] = Math.round(parsed);
+        setActiveOptionValue(
+          numKey,
+          Math.round(parsed) as AdvancedOptions[typeof numKey]
+        );
         updateLivePipelinePreview();
       }
       return;
@@ -3737,16 +4041,17 @@ function setupEventListeners(): void {
       | undefined;
     if (nullableNumKey) {
       const parsed = target.value.trim() === "" ? null : Number(target.value);
-      (state.options as unknown as Record<string, unknown>)[nullableNumKey] =
-        parsed && parsed > 0 ? parsed : null;
+      setActiveOptionValue(
+        nullableNumKey,
+        (parsed && parsed > 0 ? parsed : null) as AdvancedOptions[typeof nullableNumKey]
+      );
       updateLivePipelinePreview();
       return;
     }
 
     const textKey = target.dataset.liveOpt as keyof AdvancedOptions | undefined;
     if (textKey) {
-      (state.options as unknown as Record<string, unknown>)[textKey] =
-        target.value;
+      setActiveOptionValue(textKey, target.value as AdvancedOptions[typeof textKey]);
       updateLivePipelinePreview();
     }
   });
@@ -3757,8 +4062,7 @@ function setupEventListeners(): void {
 
     const selectKey = target.dataset.selectOpt as keyof AdvancedOptions | undefined;
     if (selectKey) {
-      (state.options as unknown as Record<string, unknown>)[selectKey] =
-        target.value;
+      setActiveOptionValue(selectKey, target.value as AdvancedOptions[typeof selectKey]);
       renderApp();
       return;
     }
@@ -3865,6 +4169,7 @@ function setupEventListeners(): void {
       state.queueFilter = "all";
       state.selectedItemId = null;
       state.activePresetId = null;
+      state.advancedScope = "global";
       renderApp();
       showToast("Coda svuotata");
       return;
@@ -3886,6 +4191,9 @@ function setupEventListeners(): void {
           nextVisible[Math.min(idx, nextVisible.length - 1)]?.id ??
           state.queue[0]?.id ??
           null;
+        if (state.queue.length === 0) {
+          state.advancedScope = "global";
+        }
         renderApp();
       }
       return;
@@ -3902,6 +4210,9 @@ function setupEventListeners(): void {
           ? 0
           : (curIdx + delta + visible.length) % visible.length;
       state.selectedItemId = visible[nextIdx].id;
+      if (state.advancedScope === "item" && state.advancedTab !== "general") {
+        state.advancedTab = tabForCategory(visible[nextIdx].file.category);
+      }
       renderApp();
     }
   });

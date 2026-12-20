@@ -92,6 +92,7 @@ export interface QueueItem {
   status: QueueStatus;
   progress: number;
   activePresetId: string | null;
+  optionsOverride?: Partial<AdvancedOptions>;
   errorMessage?: string;
   outputPath?: string;
   outputBytes?: number;
