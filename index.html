@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="it" data-theme="dark">
+<html lang="it" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,12 +8,7 @@
       (function () {
         try {
           var saved = localStorage.getItem("omniconverter.theme");
-          var theme =
-            saved === "light" || saved === "dark"
-              ? saved
-              : window.matchMedia("(prefers-color-scheme: light)").matches
-                ? "light"
-                : "dark";
+          var theme = saved === "dark" || saved === "light" ? saved : "light";
           document.documentElement.setAttribute("data-theme", theme);
         } catch (e) {}
       })();
@@ -22,6 +17,6 @@
     <script type="module" src="/src/main.ts" defer></script>
   </head>
   <body>
-    <div id="app" class="app-shell"></div>
+    <div id="app" class="app-backdrop"></div>
   </body>
 </html>
