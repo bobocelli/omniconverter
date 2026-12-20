@@ -85,6 +85,7 @@ export const DEFAULT_ADVANCED_OPTIONS: AdvancedOptions = {
   overwritePolicy: "suffix",
   filenameSuffix: "_converted",
   recursiveFolderImport: false,
+  maxConcurrency: 0,
   imageQuality: 85,
   imageResizeMode: "original",
   imageMaxWidth: 1920,

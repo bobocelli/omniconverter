@@ -72,7 +72,7 @@ interface AppState {
   pickerHighlightIndex: number;
   isConverting: boolean;
   stopRequested: boolean;
-  batchProgress: { current: number; total: number } | null;
+  batchProgress: { completed: number; active: number; total: number } | null;
   isDragging: boolean;
   appVersion: string;
   updater: UpdaterState;
@@ -173,6 +173,7 @@ const state: AppState = {
 };
 
 let pendingUpdateHandle: Update | null = null;
+const cancelledItemIds = new Set<string>();
 
 const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -198,6 +199,7 @@ function countModifiedOptions(): number {
   if (o.overwritePolicy !== d.overwritePolicy) count++;
   if (o.filenameSuffix !== d.filenameSuffix) count++;
   if (o.recursiveFolderImport !== d.recursiveFolderImport) count++;
+  if (o.maxConcurrency !== d.maxConcurrency) count++;
   if (o.imageQuality !== d.imageQuality) count++;
   if (o.imageResizeMode !== d.imageResizeMode) count++;
   if (o.stripMetadata !== d.stripMetadata) count++;
@@ -796,6 +798,15 @@ function selectPickerFormat(formatId: string): void {
   renderApp();
 }
 
+function resolveEffectiveConcurrency(): number {
+  const configured = Number(state.options.maxConcurrency) || 0;
+  if (configured > 0) {
+    return Math.max(1, Math.min(8, Math.round(configured)));
+  }
+  const cores = state.capabilities?.cpuCount ?? 4;
+  return Math.max(2, Math.min(4, Math.floor(cores / 2)));
+}
+
 async function convertItems(targets: QueueItem[]): Promise<void> {
   if (state.isConverting || targets.length === 0) return;
 
@@ -806,93 +817,144 @@ async function convertItems(targets: QueueItem[]): Promise<void> {
 
   state.isConverting = true;
   state.stopRequested = false;
-  state.batchProgress = { current: 0, total: targets.length };
+  cancelledItemIds.clear();
+  state.batchProgress = { completed: 0, active: 0, total: targets.length };
 
   for (const item of targets) {
     item.status = "queued";
-    item.progress = 8;
+    item.progress = 0;
     item.errorMessage = undefined;
     item.skipped = false;
   }
   renderApp();
 
+  const workerCount = Math.min(targets.length, resolveEffectiveConcurrency());
+  let nextIndex = 0;
+  let completedCount = 0;
+  let activeCount = 0;
   let okCount = 0;
   let errCount = 0;
-  let stopped = false;
+  let cancelledCount = 0;
 
-  for (let i = 0; i < targets.length; i++) {
-    if (state.stopRequested) {
-      stopped = true;
-      for (let j = i; j < targets.length; j++) {
-        targets[j].status = "ready";
-        targets[j].progress = 0;
+  const updateBatchProgress = () => {
+    state.batchProgress = {
+      completed: completedCount,
+      active: activeCount,
+      total: targets.length,
+    };
+  };
+
+  const runWorker = async () => {
+    while (true) {
+      if (state.stopRequested) break;
+      const idx = nextIndex++;
+      if (idx >= targets.length) break;
+
+      const item = targets[idx];
+      if (cancelledItemIds.has(item.id)) {
+        item.status = "ready";
+        item.progress = 0;
+        item.errorMessage = undefined;
+        cancelledCount++;
+        completedCount++;
+        updateBatchProgress();
+        renderApp();
+        continue;
       }
-      break;
-    }
 
-    const item = targets[i];
-    state.batchProgress = { current: i + 1, total: targets.length };
-    item.status = "converting";
-    item.progress = 5;
-    renderApp();
+      activeCount++;
+      item.status = "converting";
+      item.progress = 5;
+      updateBatchProgress();
+      renderApp();
 
-    try {
-      const result = await invoke<ConvertResult>("convert_file", {
-        req: {
-          itemId: item.id,
-          inputPath: item.file.path,
-          sourceFormat: item.file.detectedFormat || item.file.extension,
-          targetFormat: item.targetFormat,
-          category: item.file.category,
-          options: {
-            outputMode: state.options.outputMode,
-            customOutputDir: state.options.customOutputDir,
-            overwritePolicy: state.options.overwritePolicy,
-            filenameSuffix: state.options.filenameSuffix,
-            imageQuality: state.options.imageQuality,
-            imageResizeMode: state.options.imageResizeMode,
-            imageMaxWidth: state.options.imageMaxWidth,
-            imageScalePercent: state.options.imageScalePercent,
-            stripMetadata: state.options.stripMetadata,
-            jpgBackground: state.options.jpgBackground,
-            videoPreset: state.options.videoPreset,
-            videoResolution: state.options.videoResolution,
-            videoTargetMb: state.options.videoTargetMb,
-            streamCopy: state.options.streamCopy,
-            audioBitrate: state.options.audioBitrate,
-            dataPrettyPrint: state.options.dataPrettyPrint,
-            csvDelimiter: state.options.csvDelimiter,
-            pdfCompression: state.options.pdfCompression,
+      try {
+        const result = await invoke<ConvertResult>("convert_file", {
+          req: {
+            itemId: item.id,
+            inputPath: item.file.path,
+            sourceFormat: item.file.detectedFormat || item.file.extension,
+            targetFormat: item.targetFormat,
+            category: item.file.category,
+            options: {
+              outputMode: state.options.outputMode,
+              customOutputDir: state.options.customOutputDir,
+              overwritePolicy: state.options.overwritePolicy,
+              filenameSuffix: state.options.filenameSuffix,
+              imageQuality: state.options.imageQuality,
+              imageResizeMode: state.options.imageResizeMode,
+              imageMaxWidth: state.options.imageMaxWidth,
+              imageScalePercent: state.options.imageScalePercent,
+              stripMetadata: state.options.stripMetadata,
+              jpgBackground: state.options.jpgBackground,
+              videoPreset: state.options.videoPreset,
+              videoResolution: state.options.videoResolution,
+              videoTargetMb: state.options.videoTargetMb,
+              streamCopy: state.options.streamCopy,
+              audioBitrate: state.options.audioBitrate,
+              dataPrettyPrint: state.options.dataPrettyPrint,
+              csvDelimiter: state.options.csvDelimiter,
+              pdfCompression: state.options.pdfCompression,
+            },
           },
-        },
-      });
+        });
 
-      item.status = "done";
-      item.progress = 100;
-      item.outputPath = result.outputPath;
-      item.outputBytes = result.outputBytes;
-      item.elapsedMs = result.elapsedMs;
-      item.skipped = result.skipped;
-      okCount++;
-    } catch (err) {
-      item.status = "error";
-      item.progress = 100;
-      item.errorMessage = String(err);
-      errCount++;
+        item.status = "done";
+        item.progress = 100;
+        item.outputPath = result.outputPath;
+        item.outputBytes = result.outputBytes;
+        item.elapsedMs = result.elapsedMs;
+        item.skipped = result.skipped;
+        okCount++;
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes("__CANCELLED__") || cancelledItemIds.has(item.id)) {
+          item.status = "ready";
+          item.progress = 0;
+          item.errorMessage = undefined;
+          cancelledCount++;
+        } else {
+          item.status = "error";
+          item.progress = 100;
+          item.errorMessage = msg;
+          errCount++;
+        }
+      } finally {
+        activeCount--;
+        completedCount++;
+        updateBatchProgress();
+        renderApp();
+      }
     }
-    renderApp();
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  for (const item of targets) {
+    if (item.status === "queued") {
+      item.status = "ready";
+      item.progress = 0;
+    }
   }
 
+  const wasStopped = state.stopRequested;
   state.isConverting = false;
   state.stopRequested = false;
   state.batchProgress = null;
+  cancelledItemIds.clear();
   renderApp();
 
-  if (stopped) {
+  if (wasStopped) {
     showToast(
       okCount > 0
-        ? `Coda fermata (${okCount} completati)`
-        : "Conversione fermata"
+        ? `Conversione interrotta (${okCount} completati)`
+        : "Conversione interrotta"
+    );
+  } else if (cancelledCount > 0 && errCount === 0) {
+    showToast(
+      okCount > 0
+        ? `Completati ${okCount} file · ${cancelledCount} annullati`
+        : "Conversione annullata"
     );
   } else if (errCount === 0) {
     showToast(
@@ -931,8 +993,36 @@ async function retryFailedItems(): Promise<void> {
 function requestStopConversion(): void {
   if (!state.isConverting || state.stopRequested) return;
   state.stopRequested = true;
+  for (const item of state.queue) {
+    if (item.status === "queued") {
+      item.status = "ready";
+      item.progress = 0;
+    }
+  }
   renderApp();
-  showToast("Arresto dopo il file corrente…");
+  showToast("Arresto immediato delle conversioni in corso…");
+  if (isTauriRuntime()) {
+    void invoke<number>("cancel_all_conversions").catch(() => {});
+  }
+}
+
+function cancelSingleItem(itemId: string): void {
+  if (!state.isConverting) return;
+  const item = state.queue.find((q) => q.id === itemId);
+  if (!item) return;
+
+  cancelledItemIds.add(itemId);
+  if (item.status === "queued") {
+    item.status = "ready";
+    item.progress = 0;
+    renderApp();
+    showToast("File annullato dalla coda");
+  } else if (item.status === "converting") {
+    showToast("Annullamento file in corso…");
+    if (isTauriRuntime()) {
+      void invoke<boolean>("cancel_conversion", { itemId }).catch(() => {});
+    }
+  }
 }
 
 function formatSizeDelta(inputBytes: number, outputBytes: number): string {
@@ -1193,6 +1283,16 @@ function renderAdvancedPanel(): string {
       <div class="adv-field ${o.overwritePolicy !== "suffix" ? "is-dimmed" : ""}">
         <label class="adv-label" for="opt-suffix" data-tip="Testo aggiunto alla fine del nome file per non sovrascrivere l'originale (es. foto_converted.jpg).">Suffisso nome</label>
         <input id="opt-suffix" class="input-box" type="text" value="${escapeHtml(o.filenameSuffix)}" data-live-opt="filenameSuffix" placeholder="_converted" ${o.overwritePolicy !== "suffix" ? "disabled" : ""} />
+      </div>
+      <div class="adv-field">
+        <span class="adv-label" data-tip="Numero di file convertiti contemporaneamente. Auto usa metà dei core CPU (tra 2 e 4 worker).">Conversioni parallele</span>
+        <div class="segmented">
+          <button type="button" class="seg-btn ${o.maxConcurrency === 0 ? "active" : ""}" data-action="set-opt-num" data-key="maxConcurrency" data-value="0">Auto (${Math.max(2, Math.min(4, Math.floor((state.capabilities?.cpuCount ?? 4) / 2)))})</button>
+          <button type="button" class="seg-btn ${o.maxConcurrency === 1 ? "active" : ""}" data-action="set-opt-num" data-key="maxConcurrency" data-value="1">1</button>
+          <button type="button" class="seg-btn ${o.maxConcurrency === 2 ? "active" : ""}" data-action="set-opt-num" data-key="maxConcurrency" data-value="2">2</button>
+          <button type="button" class="seg-btn ${o.maxConcurrency === 4 ? "active" : ""}" data-action="set-opt-num" data-key="maxConcurrency" data-value="4">4</button>
+          <button type="button" class="seg-btn ${o.maxConcurrency === 6 ? "active" : ""}" data-action="set-opt-num" data-key="maxConcurrency" data-value="6">6</button>
+        </div>
       </div>
       <div class="adv-field" style="justify-content: center;">
         <button type="button" class="switch-inline" data-action="toggle-opt" data-key="recursiveFolderImport">
@@ -1573,7 +1673,9 @@ function renderListItem(item: QueueItem): string {
 
         <div class="row-mini-actions">
           ${
-            item.status === "error"
+            item.status === "converting" || item.status === "queued"
+              ? `<button type="button" class="mini-icon-btn danger" data-action="cancel-item" data-item-id="${item.id}" title="Annulla subito questo file">${ICONS.stop}</button>`
+              : item.status === "error"
               ? `<button type="button" class="mini-icon-btn accent" data-action="retry-item" data-item-id="${item.id}" title="Riprova questo file" ${state.isConverting ? "disabled" : ""}>${ICONS.refresh}</button>`
               : item.status === "ready"
               ? `<button type="button" class="mini-icon-btn accent" data-action="convert-item" data-item-id="${item.id}" title="Converti solo questo file" ${state.isConverting ? "disabled" : ""}>${ICONS.play}</button>`
@@ -1675,7 +1777,9 @@ function renderPermuteTile(item: QueueItem): string {
           <span class="src-ext-label">${escapeHtml(srcLabel)} →</span>
           <div style="display: flex; align-items: center; gap: 4px;">
             ${
-              item.status === "error"
+              item.status === "converting" || item.status === "queued"
+                ? `<button type="button" class="mini-icon-btn danger" data-action="cancel-item" data-item-id="${item.id}" title="Annulla subito questo file">${ICONS.stop}</button>`
+                : item.status === "error"
                 ? `<button type="button" class="mini-icon-btn accent" data-action="retry-item" data-item-id="${item.id}" title="Riprova" ${state.isConverting ? "disabled" : ""}>${ICONS.refresh}</button>`
                 : item.status === "ready"
                 ? `<button type="button" class="mini-icon-btn accent" data-action="convert-item" data-item-id="${item.id}" title="Converti solo questo" ${state.isConverting ? "disabled" : ""}>${ICONS.play}</button>`
@@ -1743,7 +1847,9 @@ function renderMainPane(): string {
   const pendingToConvert = state.queue.filter((q) => q.status !== "done").length;
   const convertLabel = state.isConverting
     ? state.batchProgress
-      ? `Conversione ${state.batchProgress.current} / ${state.batchProgress.total}…`
+      ? state.batchProgress.active > 1
+        ? `${state.batchProgress.completed}/${state.batchProgress.total} · ${state.batchProgress.active} attivi…`
+        : `Conversione ${Math.min(state.batchProgress.completed + state.batchProgress.active, state.batchProgress.total)} / ${state.batchProgress.total}…`
       : "Conversione in corso…"
     : count === 0
       ? "Converti"
@@ -1887,7 +1993,7 @@ function renderMainPane(): string {
         <div class="footer-actions">
           ${
             state.isConverting
-              ? `<button type="button" class="btn-fluent-danger" data-action="stop-conversion" ${state.stopRequested ? "disabled" : ""} title="Interrompe la coda al termine del file corrente">
+              ? `<button type="button" class="btn-fluent-danger" data-action="stop-conversion" ${state.stopRequested ? "disabled" : ""} title="Interrompe subito tutte le conversioni in corso">
                   ${ICONS.stop}
                   <span>${state.stopRequested ? "Arresto…" : "Ferma"}</span>
                 </button>`
@@ -2244,6 +2350,11 @@ function setupEventListeners(): void {
       case "stop-conversion":
         requestStopConversion();
         break;
+      case "cancel-item": {
+        const itemId = actionEl.dataset.itemId;
+        if (itemId) cancelSingleItem(itemId);
+        break;
+      }
       case "set-filter": {
         const filter = actionEl.dataset.filter as QueueFilter | undefined;
         if (filter) {
@@ -2321,6 +2432,18 @@ function setupEventListeners(): void {
         if (key && val !== undefined) {
           (state.options as unknown as Record<string, unknown>)[key] = val;
           renderApp();
+        }
+        break;
+      }
+      case "set-opt-num": {
+        const key = actionEl.dataset.key as keyof AdvancedOptions | undefined;
+        const val = actionEl.dataset.value;
+        if (key && val !== undefined) {
+          const parsed = Number(val);
+          if (Number.isFinite(parsed)) {
+            (state.options as unknown as Record<string, unknown>)[key] = parsed;
+            renderApp();
+          }
         }
         break;
       }

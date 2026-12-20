@@ -1,10 +1,12 @@
 mod converter;
 
+use converter::cancel::JobRegistry;
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use tauri::Emitter;
 use tauri_plugin_opener::OpenerExt;
 
@@ -47,6 +49,7 @@ pub struct EngineStatus {
 pub struct SystemCapabilities {
     pub os: String,
     pub arch: String,
+    pub cpu_count: usize,
     pub engines: Vec<EngineStatus>,
 }
 
@@ -435,9 +438,14 @@ fn get_system_capabilities() -> SystemCapabilities {
         },
     ];
 
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+
     SystemCapabilities {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
+        cpu_count,
         engines,
     }
 }
@@ -507,32 +515,77 @@ struct ConversionProgressEvent {
     progress: u8,
 }
 
+struct JobUnregisterGuard {
+    registry: Arc<JobRegistry>,
+    job_id: String,
+}
+
+impl Drop for JobUnregisterGuard {
+    fn drop(&mut self) {
+        self.registry.unregister_job(&self.job_id);
+    }
+}
+
 #[tauri::command]
 async fn convert_file(
     app: tauri::AppHandle,
+    registry: tauri::State<'_, Arc<JobRegistry>>,
     req: converter::ConvertRequest,
 ) -> Result<converter::ConvertResult, String> {
+    let reg = Arc::clone(registry.inner());
+    let job_id = req
+        .item_id
+        .clone()
+        .unwrap_or_else(|| format!("anon-{}", req.input_path));
+    let token = reg.register_job(job_id.clone());
+
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = JobUnregisterGuard {
+            registry: Arc::clone(&reg),
+            job_id,
+        };
         let item_id = req.item_id.clone();
-        converter::execute_conversion_with_progress(&req, |pct| {
-            if let Some(ref id) = item_id {
-                let _ = app.emit(
-                    "conversion-progress",
-                    ConversionProgressEvent {
-                        item_id: id.clone(),
-                        progress: pct,
-                    },
-                );
-            }
-        })
+        converter::execute_conversion_with_progress_and_cancel(
+            &req,
+            &token,
+            Some(reg.as_ref()),
+            |pct| {
+                if let Some(ref id) = item_id {
+                    let _ = app.emit(
+                        "conversion-progress",
+                        ConversionProgressEvent {
+                            item_id: id.clone(),
+                            progress: pct,
+                        },
+                    );
+                }
+            },
+        )
     })
     .await
     .map_err(|e| format!("Errore thread di conversione: {}", e))?
 }
 
+#[tauri::command]
+fn cancel_conversion(
+    registry: tauri::State<'_, Arc<JobRegistry>>,
+    item_id: String,
+) -> bool {
+    registry.cancel_job(&item_id)
+}
+
+#[tauri::command]
+fn cancel_all_conversions(registry: tauri::State<'_, Arc<JobRegistry>>) -> usize {
+    registry.cancel_all()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let job_registry = Arc::new(JobRegistry::default());
+    let exit_registry = Arc::clone(&job_registry);
+
     tauri::Builder::default()
+        .manage(job_registry)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -547,8 +600,15 @@ pub fn run() {
             get_system_capabilities,
             open_file_path,
             reveal_in_folder,
-            convert_file
+            convert_file,
+            cancel_conversion,
+            cancel_all_conversions
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                exit_registry.cancel_all();
+            }
+        });
 }

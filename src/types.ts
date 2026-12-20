@@ -55,6 +55,7 @@ export interface AdvancedOptions {
   overwritePolicy: "suffix" | "overwrite" | "skip";
   filenameSuffix: string;
   recursiveFolderImport: boolean;
+  maxConcurrency: number;
   // Image
   imageQuality: number;
   imageResizeMode: "original" | "maxWidth" | "scale";
@@ -108,5 +109,6 @@ export interface EngineStatus {
 export interface SystemCapabilities {
   os: string;
   arch: string;
+  cpuCount?: number;
   engines: EngineStatus[];
 }

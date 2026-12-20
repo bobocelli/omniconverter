@@ -1,10 +1,13 @@
 pub mod archives;
+pub mod cancel;
 pub mod data;
 pub mod documents;
 pub mod images;
 pub mod media;
 
+use cancel::{CancelToken, JobRegistry, CANCELLED_ERROR};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -83,6 +86,15 @@ pub fn resolve_output_path(
     target_ext: &str,
     options: &ConvertOptions,
 ) -> Result<(PathBuf, bool), String> {
+    resolve_output_path_with_reserved(input_path, target_ext, options, None)
+}
+
+pub fn resolve_output_path_with_reserved(
+    input_path: &Path,
+    target_ext: &str,
+    options: &ConvertOptions,
+    reserved: Option<&HashSet<PathBuf>>,
+) -> Result<(PathBuf, bool), String> {
     let raw_stem = input_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -126,7 +138,9 @@ pub fn resolve_output_path(
         candidate = target_dir.join(format!("{}_converted.{}", stem, clean_ext));
     }
 
-    if candidate.exists() {
+    let is_taken = |p: &Path| p.exists() || reserved.is_some_and(|set| set.contains(p));
+
+    if is_taken(&candidate) {
         match options.overwrite_policy.as_str() {
             "skip" => return Ok((candidate, true)),
             "overwrite" => return Ok((candidate, false)),
@@ -138,7 +152,7 @@ pub fn resolve_output_path(
                 };
                 for idx in 2..=999 {
                     let numbered = target_dir.join(format!("{}{}_{}.{}", stem, suffix, idx, clean_ext));
-                    if !numbered.exists() {
+                    if !is_taken(&numbered) {
                         candidate = numbered;
                         break;
                     }
@@ -150,13 +164,42 @@ pub fn resolve_output_path(
     Ok((candidate, false))
 }
 
+struct OutputReservationGuard<'a> {
+    registry: Option<&'a JobRegistry>,
+    path: PathBuf,
+}
+
+impl Drop for OutputReservationGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(reg) = self.registry {
+            reg.release_output_path(&self.path);
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn execute_conversion_with_progress<F>(
     req: &ConvertRequest,
+    on_progress: F,
+) -> Result<ConvertResult, String>
+where
+    F: FnMut(u8),
+{
+    let token = CancelToken::new();
+    execute_conversion_with_progress_and_cancel(req, &token, None, on_progress)
+}
+
+pub fn execute_conversion_with_progress_and_cancel<F>(
+    req: &ConvertRequest,
+    token: &CancelToken,
+    registry: Option<&JobRegistry>,
     mut on_progress: F,
 ) -> Result<ConvertResult, String>
 where
     F: FnMut(u8),
 {
+    token.check()?;
+
     let start = Instant::now();
     let input_path = Path::new(&req.input_path);
     if !input_path.exists() {
@@ -167,7 +210,23 @@ where
     let src = req.source_format.to_ascii_lowercase();
     let dst = req.target_format.to_ascii_lowercase();
 
-    let (output_path, should_skip) = resolve_output_path(input_path, &dst, &req.options)?;
+    let (output_path, should_skip) = if let Some(reg) = registry {
+        reg.reserve_output_path(|reserved| {
+            resolve_output_path_with_reserved(input_path, &dst, &req.options, Some(reserved))
+        })?
+    } else {
+        resolve_output_path(input_path, &dst, &req.options)?
+    };
+
+    let _reservation_guard = if !should_skip {
+        Some(OutputReservationGuard {
+            registry,
+            path: output_path.clone(),
+        })
+    } else {
+        None
+    };
+
     if should_skip {
         on_progress(100);
         let existing_bytes = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
@@ -181,30 +240,66 @@ where
         });
     }
 
-    let engine_used = if images::supports_pair(&src, &dst) {
+    let engine_res: Result<&'static str, String> = if images::supports_pair(&src, &dst) {
+        token.check()?;
         on_progress(25);
         images::convert_image(input_path, &output_path, &dst, &req.options)?;
+        token.check()?;
         on_progress(100);
-        "Core Rust (Image)"
+        Ok("Core Rust (Image)")
     } else if data::supports_pair(&src, &dst) {
+        token.check()?;
         on_progress(25);
         data::convert_data(input_path, &output_path, &src, &dst, &req.options)?;
+        token.check()?;
         on_progress(100);
-        "Core Rust (Data)"
+        Ok("Core Rust (Data)")
     } else if media::supports_pair(&src, &dst) {
-        media::convert_media(input_path, &output_path, &src, &dst, &req.options, on_progress)?;
-        "FFmpeg"
+        media::convert_media(
+            input_path,
+            &output_path,
+            &src,
+            &dst,
+            &req.options,
+            token,
+            on_progress,
+        )?;
+        Ok("FFmpeg")
     } else if archives::supports_pair(&src, &dst) {
-        archives::convert_archive(input_path, &output_path, &src, &dst, on_progress)?
+        archives::convert_archive(input_path, &output_path, &src, &dst, token, on_progress)
     } else if documents::supports_pair(&src, &dst) {
-        documents::convert_document(input_path, &output_path, &src, &dst, &req.options, on_progress)?
+        documents::convert_document(
+            input_path,
+            &output_path,
+            &src,
+            &dst,
+            &req.options,
+            token,
+            on_progress,
+        )
     } else {
-        return Err(format!(
+        Err(format!(
             "Conversione {} → {} non supportata.",
             src.to_uppercase(),
             dst.to_uppercase()
-        ));
+        ))
     };
+
+    let engine_used = match engine_res {
+        Ok(eng) => eng,
+        Err(err) => {
+            if token.is_cancelled() || err == CANCELLED_ERROR {
+                let _ = fs::remove_file(&output_path);
+                return Err(CANCELLED_ERROR.to_string());
+            }
+            return Err(err);
+        }
+    };
+
+    if token.is_cancelled() {
+        let _ = fs::remove_file(&output_path);
+        return Err(CANCELLED_ERROR.to_string());
+    }
 
     let output_bytes = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
 
@@ -658,6 +753,77 @@ mod tests {
         assert!(txt.contains("Titolo Test"));
         assert!(txt.contains("Ciao mondo da OmniConverter."));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cancel_token_kills_running_process() {
+        use std::time::Duration;
+
+        let token = CancelToken::new();
+        let killer = token.clone();
+        let start = Instant::now();
+
+        let killer_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            killer.cancel();
+        });
+
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "10", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("10");
+            c
+        };
+
+        let res = cancel::run_cancellable_command(&mut cmd, &token, "TestSleep");
+        let _ = killer_thread.join();
+
+        assert_eq!(res.unwrap_err(), CANCELLED_ERROR);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "Process should have been killed immediately"
+        );
+    }
+
+    #[test]
+    fn test_parallel_output_path_reservation() {
+        let dir = std::env::temp_dir().join("omniconverter_test_reserve");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let input = dir.join("photo.png");
+        fs::write(&input, b"fake").unwrap();
+
+        let mut opts = base_options(&dir);
+        opts.overwrite_policy = "suffix".into();
+        opts.filename_suffix = "_converted".into();
+
+        let reg = JobRegistry::default();
+        let (p1, skip1) = reg
+            .reserve_output_path(|res| {
+                resolve_output_path_with_reserved(&input, "jpg", &opts, Some(res))
+            })
+            .unwrap();
+        let (p2, skip2) = reg
+            .reserve_output_path(|res| {
+                resolve_output_path_with_reserved(&input, "jpg", &opts, Some(res))
+            })
+            .unwrap();
+
+        assert!(!skip1 && !skip2);
+        assert_ne!(p1, p2);
+        assert!(p1.ends_with("photo_converted.jpg"));
+        assert!(p2.ends_with("photo_converted_2.jpg"));
+
+        reg.release_output_path(&p1);
+        reg.release_output_path(&p2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

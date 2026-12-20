@@ -1,3 +1,4 @@
+use super::cancel::{run_cancellable_command, CancelToken};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -184,7 +185,13 @@ fn has_any_entries(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn extract_with_7z(input: &Path, dest: &Path, src: &str) -> Result<(), String> {
+fn extract_with_7z(
+    input: &Path,
+    dest: &Path,
+    src: &str,
+    token: &CancelToken,
+) -> Result<(), String> {
+    token.check()?;
     let bin = find_sevenzip().ok_or_else(|| {
         format!(
             "Per estrarre archivi {} è necessario 7-Zip installato sul sistema.",
@@ -200,9 +207,7 @@ fn extract_with_7z(input: &Path, dest: &Path, src: &str) -> Result<(), String> {
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Impossibile avviare 7-Zip: {}", e))?;
+    let output = run_cancellable_command(&mut cmd, token, "7-Zip")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Errore estrazione 7-Zip: {}", stderr.trim()));
@@ -292,7 +297,13 @@ fn pack_tar_gz(src_dir: &Path, output: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn pack_with_7z(src_dir: &Path, output: &Path, dst: &str) -> Result<(), String> {
+fn pack_with_7z(
+    src_dir: &Path,
+    output: &Path,
+    dst: &str,
+    token: &CancelToken,
+) -> Result<(), String> {
+    token.check()?;
     let bin = find_sevenzip().ok_or_else(|| {
         format!(
             "Per creare archivi {} è necessario 7-Zip installato sul sistema.",
@@ -313,9 +324,7 @@ fn pack_with_7z(src_dir: &Path, output: &Path, dst: &str) -> Result<(), String> 
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output_res = cmd
-        .output()
-        .map_err(|e| format!("Impossibile avviare 7-Zip: {}", e))?;
+    let output_res = run_cancellable_command(&mut cmd, token, "7-Zip")?;
     if !output_res.status.success() {
         let stderr = String::from_utf8_lossy(&output_res.stderr);
         return Err(format!("Errore creazione archivio 7-Zip: {}", stderr.trim()));
@@ -328,11 +337,13 @@ pub fn convert_archive<F>(
     output: &Path,
     src: &str,
     dst: &str,
+    token: &CancelToken,
     mut on_progress: F,
 ) -> Result<&'static str, String>
 where
     F: FnMut(u8),
 {
+    token.check()?;
     on_progress(10);
     let staging = TempDirGuard::new("omniconverter_arc")?;
 
@@ -345,7 +356,7 @@ where
         }
         "gz" | "tgz" => extract_gz(input, staging.path())?,
         "7z" | "rar" | "bz2" | "xz" => {
-            extract_with_7z(input, staging.path(), src)?;
+            extract_with_7z(input, staging.path(), src, token)?;
             used_7z = true;
         }
         _ => {
@@ -356,6 +367,7 @@ where
         }
     }
 
+    token.check()?;
     on_progress(55);
 
     match dst {
@@ -363,7 +375,7 @@ where
         "tar" => pack_tar(staging.path(), output)?,
         "gz" | "tgz" => pack_tar_gz(staging.path(), output)?,
         "7z" | "bz2" | "xz" => {
-            pack_with_7z(staging.path(), output, dst)?;
+            pack_with_7z(staging.path(), output, dst, token)?;
             used_7z = true;
         }
         _ => {
@@ -374,6 +386,7 @@ where
         }
     }
 
+    token.check()?;
     on_progress(100);
     Ok(if used_7z {
         "7-Zip"

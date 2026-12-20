@@ -1,3 +1,4 @@
+use super::cancel::{run_cancellable_command, CancelToken};
 use super::ConvertOptions;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -404,7 +405,14 @@ fn convert_text_native(input: &Path, output: &Path, src: &str, dst: &str) -> Res
     fs::write(output, rendered).map_err(|e| format!("Impossibile salvare il documento: {}", e))
 }
 
-fn convert_with_pandoc(input: &Path, output: &Path, src: &str, dst: &str) -> Result<(), String> {
+fn convert_with_pandoc(
+    input: &Path,
+    output: &Path,
+    src: &str,
+    dst: &str,
+    token: &CancelToken,
+) -> Result<(), String> {
+    token.check()?;
     let bin = find_pandoc().ok_or_else(|| {
         format!(
             "Per convertire {} → {} è necessario Pandoc (installabile da pandoc.org oppure con 'winget install JohnMacFarlane.Pandoc' / 'brew install pandoc').",
@@ -423,9 +431,7 @@ fn convert_with_pandoc(input: &Path, output: &Path, src: &str, dst: &str) -> Res
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let res = cmd
-        .output()
-        .map_err(|e| format!("Impossibile avviare Pandoc: {}", e))?;
+    let res = run_cancellable_command(&mut cmd, token, "Pandoc")?;
     if !res.status.success() {
         let stderr = String::from_utf8_lossy(&res.stderr);
         return Err(format!("Errore Pandoc: {}", stderr.trim()));
@@ -433,7 +439,13 @@ fn convert_with_pandoc(input: &Path, output: &Path, src: &str, dst: &str) -> Res
     Ok(())
 }
 
-fn convert_with_soffice_to_pdf(input: &Path, output: &Path, src: &str) -> Result<(), String> {
+fn convert_with_soffice_to_pdf(
+    input: &Path,
+    output: &Path,
+    src: &str,
+    token: &CancelToken,
+) -> Result<(), String> {
+    token.check()?;
     let bin = find_soffice().ok_or_else(|| {
         format!(
             "Per convertire {} in PDF è necessario LibreOffice (installabile da libreoffice.org).",
@@ -478,9 +490,13 @@ fn convert_with_soffice_to_pdf(input: &Path, output: &Path, src: &str) -> Result
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let res = cmd
-        .output()
-        .map_err(|e| format!("Impossibile avviare LibreOffice: {}", e))?;
+    let res = match run_cancellable_command(&mut cmd, token, "LibreOffice") {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(e);
+        }
+    };
     if !res.status.success() {
         let _ = fs::remove_dir_all(&temp_dir);
         let stderr = String::from_utf8_lossy(&res.stderr);
@@ -513,7 +529,9 @@ fn convert_pdf_to_image(
     output: &Path,
     dst: &str,
     options: &ConvertOptions,
+    token: &CancelToken,
 ) -> Result<(), String> {
+    token.check()?;
     let bin = find_magick().ok_or_else(|| {
         format!(
             "Per convertire PDF in {} è necessario ImageMagick (installabile da imagemagick.org o 'winget install ImageMagick.ImageMagick' / 'brew install imagemagick').",
@@ -538,9 +556,7 @@ fn convert_pdf_to_image(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let res = cmd
-        .output()
-        .map_err(|e| format!("Impossibile avviare ImageMagick: {}", e))?;
+    let res = run_cancellable_command(&mut cmd, token, "ImageMagick")?;
     if !res.status.success() {
         let stderr = String::from_utf8_lossy(&res.stderr);
         return Err(format!("Errore ImageMagick: {}", stderr.trim()));
@@ -554,15 +570,18 @@ pub fn convert_document<F>(
     src: &str,
     dst: &str,
     options: &ConvertOptions,
+    token: &CancelToken,
     mut on_progress: F,
 ) -> Result<&'static str, String>
 where
     F: FnMut(u8),
 {
+    token.check()?;
     on_progress(15);
 
     if RASTER_FOR_PDF.contains(&src) && dst == "pdf" {
         convert_image_to_pdf(input, output, options)?;
+        token.check()?;
         on_progress(100);
         return Ok("Core Rust (PDF)");
     }
@@ -570,29 +589,30 @@ where
     if TEXT_NATIVE.contains(&src) && TEXT_NATIVE.contains(&dst) {
         // Prefer Pandoc for HTML -> MD if installed, otherwise use native Rust
         if src == "html" && dst == "md" && find_pandoc().is_some() {
-            convert_with_pandoc(input, output, src, dst)?;
+            convert_with_pandoc(input, output, src, dst, token)?;
             on_progress(100);
             return Ok("Pandoc");
         }
         convert_text_native(input, output, src, dst)?;
+        token.check()?;
         on_progress(100);
         return Ok("Core Rust (Document)");
     }
 
     if OFFICE_TO_PDF.contains(&src) && dst == "pdf" {
-        convert_with_soffice_to_pdf(input, output, src)?;
+        convert_with_soffice_to_pdf(input, output, src, token)?;
         on_progress(100);
         return Ok("LibreOffice");
     }
 
     if PANDOC_FORMATS.contains(&src) && PANDOC_FORMATS.contains(&dst) {
-        convert_with_pandoc(input, output, src, dst)?;
+        convert_with_pandoc(input, output, src, dst, token)?;
         on_progress(100);
         return Ok("Pandoc");
     }
 
     if src == "pdf" && PDF_IMAGE_TARGETS.contains(&dst) {
-        convert_pdf_to_image(input, output, dst, options)?;
+        convert_pdf_to_image(input, output, dst, options, token)?;
         on_progress(100);
         return Ok("ImageMagick");
     }

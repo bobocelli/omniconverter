@@ -1,7 +1,9 @@
+use super::cancel::{CancelToken, CANCELLED_ERROR};
 use super::ConvertOptions;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -121,16 +123,20 @@ pub fn convert_media<F>(
     src_ext: &str,
     dst_ext: &str,
     options: &ConvertOptions,
+    token: &CancelToken,
     mut on_progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(u8),
 {
+    token.check()?;
+
     let ffmpeg = find_ffmpeg().ok_or_else(|| {
         "FFmpeg non trovato sul sistema. Installalo con `winget install Gyan.FFmpeg` (Windows) o `brew install ffmpeg` (macOS).".to_string()
     })?;
 
     let duration_secs = probe_duration_secs(input_path);
+    token.check()?;
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-i".into(),
@@ -312,38 +318,74 @@ where
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    token.check()?;
+
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Impossibile avviare FFmpeg: {}", e))?;
 
+    let stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    token.register_child(child)?;
+
     let mut last_pct: u8 = 5;
     on_progress(last_pct);
 
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if let Some(val) = line.strip_prefix("out_time_us=") {
-                if let (Ok(us), Some(dur)) = (val.trim().parse::<f64>(), duration_secs) {
-                    if dur > 0.0 && us >= 0.0 {
-                        let pct = ((us / 1_000_000.0 / dur) * 100.0).round().clamp(5.0, 99.0) as u8;
-                        if pct > last_pct {
-                            last_pct = pct;
-                            on_progress(pct);
+    let mut stderr_buf = Vec::new();
+
+    thread::scope(|s| {
+        let stderr_handle = s.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe.take() {
+                let _ = err.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        if let Some(stdout) = stdout_pipe {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if token.is_cancelled() {
+                    break;
+                }
+                if let Some(val) = line.strip_prefix("out_time_us=") {
+                    if let (Ok(us), Some(dur)) = (val.trim().parse::<f64>(), duration_secs) {
+                        if dur > 0.0 && us >= 0.0 {
+                            let pct = ((us / 1_000_000.0 / dur) * 100.0)
+                                .round()
+                                .clamp(5.0, 99.0) as u8;
+                            if pct > last_pct {
+                                last_pct = pct;
+                                on_progress(pct);
+                            }
                         }
                     }
+                } else if line.trim() == "progress=end" {
+                    on_progress(99);
                 }
-            } else if line.trim() == "progress=end" {
-                on_progress(99);
             }
         }
+
+        if let Ok(err_bytes) = stderr_handle.join() {
+            stderr_buf = err_bytes;
+        }
+    });
+
+    let status = if let Some(mut child) = token.take_child() {
+        child
+            .wait()
+            .map_err(|e| format!("Errore attesa processo FFmpeg: {}", e))?
+    } else {
+        return Err(CANCELLED_ERROR.to_string());
+    };
+
+    if token.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Errore attesa processo FFmpeg: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
         let brief = stderr
             .lines()
             .last()
