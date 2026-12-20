@@ -23,7 +23,7 @@ import type {
   ThemeMode,
 } from "./types";
 
-type DrawerTab = "general" | "image" | "media" | "data";
+type InspectorTab = "general" | "image" | "media" | "data";
 
 type PickerContext =
   | { kind: "item"; itemId: string; anchorRect: DOMRect }
@@ -35,15 +35,15 @@ interface AppState {
   queue: QueueItem[];
   selectedItemId: string | null;
   activePresetId: string | null;
-  advancedOpen: boolean;
-  drawerTab: DrawerTab;
+  inspectorOpen: boolean;
+  inspectorTab: InspectorTab;
   options: AdvancedOptions;
   capabilities: SystemCapabilities | null;
   enginesOpen: boolean;
   picker: PickerContext;
   pickerQuery: string;
   pickerHighlightIndex: number;
-  planModalOpen: boolean;
+  planOpen: boolean;
   isDragging: boolean;
 }
 
@@ -66,15 +66,15 @@ const state: AppState = {
   queue: [],
   selectedItemId: null,
   activePresetId: null,
-  advancedOpen: false,
-  drawerTab: "general",
+  inspectorOpen: false,
+  inspectorTab: "general",
   options: { ...DEFAULT_ADVANCED_OPTIONS },
   capabilities: null,
   enginesOpen: false,
   picker: null,
   pickerQuery: "",
   pickerHighlightIndex: 0,
-  planModalOpen: false,
+  planOpen: false,
   isDragging: false,
 };
 
@@ -115,7 +115,7 @@ function countModifiedOptions(): number {
   return count;
 }
 
-function drawerTabForCategory(cat: FileCategory): DrawerTab {
+function inspectorTabForCategory(cat: FileCategory): InspectorTab {
   if (cat === "image") return "image";
   if (cat === "video" || cat === "audio") return "media";
   if (cat === "data" || cat === "document") return "data";
@@ -135,14 +135,13 @@ function showToast(message: string): void {
   if (!stack) return;
   const el = document.createElement("div");
   el.className = "toast";
-  el.innerHTML = `${ICONS.sparkles}<span>${escapeHtml(message)}</span>`;
+  el.textContent = message;
   stack.appendChild(el);
   window.setTimeout(() => {
     el.style.opacity = "0";
-    el.style.transform = "translateY(6px)";
-    el.style.transition = "opacity 0.18s ease, transform 0.18s ease";
-    window.setTimeout(() => el.remove(), 200);
-  }, 2800);
+    el.style.transition = "opacity 140ms ease";
+    window.setTimeout(() => el.remove(), 160);
+  }, 2400);
 }
 
 function toggleTheme(): void {
@@ -154,6 +153,16 @@ function toggleTheme(): void {
     // ignore
   }
   renderApp();
+}
+
+function guessCategoryFallback(ext: string): FileCategory {
+  if (["png", "jpg", "jpeg", "webp", "avif", "heic", "gif", "svg", "ico", "bmp"].includes(ext)) return "image";
+  if (["mp4", "mkv", "mov", "webm", "avi"].includes(ext)) return "video";
+  if (["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"].includes(ext)) return "audio";
+  if (["pdf", "docx", "doc", "md", "txt", "html", "epub", "pptx"].includes(ext)) return "document";
+  if (["json", "yaml", "yml", "toml", "csv", "xml", "xlsx"].includes(ext)) return "data";
+  if (["zip", "7z", "rar", "tar", "gz"].includes(ext)) return "archive";
+  return "unknown";
 }
 
 async function addFilePaths(
@@ -171,7 +180,6 @@ async function addFilePaths(
       return;
     }
   } else {
-    // Graceful browser fallback
     inspected = paths.map((p) => {
       const name = p.split(/[\\/]/).pop() ?? p;
       const dot = name.lastIndexOf(".");
@@ -216,15 +224,14 @@ async function addFilePaths(
       itemPresetId = activePreset.id;
     }
 
-    const newItem: QueueItem = {
+    state.queue.push({
       id: uid(),
       file: info,
       targetFormat,
       status: "ready",
       progress: 0,
       activePresetId: itemPresetId,
-    };
-    state.queue.push(newItem);
+    });
     added++;
   }
 
@@ -232,36 +239,23 @@ async function addFilePaths(
     state.selectedItemId = state.queue[0]?.id ?? null;
   }
 
+  state.planOpen = false;
   renderApp();
 
   if (added > 0 && skipped > 0) {
-    showToast(
-      `Aggiunti ${added} file (${skipped} già presenti in coda)`
-    );
+    showToast(`Aggiunti ${added} file (${skipped} già in coda)`);
   } else if (added > 0) {
     showToast(
-      added === 1
-        ? `Aggiunto "${inspected[0].name}"`
-        : `Aggiunti ${added} file alla coda`
+      added === 1 ? `Aggiunto ${inspected[0].name}` : `Aggiunti ${added} file`
     );
   } else if (skipped > 0) {
-    showToast("I file selezionati sono già presenti in coda");
+    showToast("File già presenti in coda");
   }
-}
-
-function guessCategoryFallback(ext: string): FileCategory {
-  if (["png", "jpg", "jpeg", "webp", "avif", "heic", "gif", "svg", "ico", "bmp"].includes(ext)) return "image";
-  if (["mp4", "mkv", "mov", "webm", "avi"].includes(ext)) return "video";
-  if (["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"].includes(ext)) return "audio";
-  if (["pdf", "docx", "doc", "md", "txt", "html", "epub", "pptx"].includes(ext)) return "document";
-  if (["json", "yaml", "yml", "toml", "csv", "xml", "xlsx"].includes(ext)) return "data";
-  if (["zip", "7z", "rar", "tar", "gz"].includes(ext)) return "archive";
-  return "unknown";
 }
 
 async function browseFiles(presetOverride?: PresetDefinition | null): Promise<void> {
   if (!isTauriRuntime()) {
-    showToast("Selettore file nativo disponibile nell'app desktop Tauri");
+    showToast("Selettore nativo disponibile nell'app desktop");
     return;
   }
   try {
@@ -269,7 +263,7 @@ async function browseFiles(presetOverride?: PresetDefinition | null): Promise<vo
       multiple: true,
       directory: false,
       title: presetOverride
-        ? `Seleziona file per: ${presetOverride.title}`
+        ? `Seleziona file — ${presetOverride.title}`
         : "Seleziona file da convertire",
     });
     if (!selected) return;
@@ -282,14 +276,14 @@ async function browseFiles(presetOverride?: PresetDefinition | null): Promise<vo
 
 async function browseFolderToImport(): Promise<void> {
   if (!isTauriRuntime()) {
-    showToast("Importazione cartella disponibile nell'app desktop Tauri");
+    showToast("Importazione cartella disponibile nell'app desktop");
     return;
   }
   try {
     const selected = await openDialog({
       multiple: true,
       directory: true,
-      title: "Seleziona una cartella da importare",
+      title: "Importa cartella",
     });
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
@@ -301,14 +295,14 @@ async function browseFolderToImport(): Promise<void> {
 
 async function pickOutputFolder(): Promise<void> {
   if (!isTauriRuntime()) {
-    showToast("Selettore cartella disponibile nell'app desktop Tauri");
+    showToast("Selettore cartella disponibile nell'app desktop");
     return;
   }
   try {
     const selected = await openDialog({
       multiple: false,
       directory: true,
-      title: "Scegli la cartella di output",
+      title: "Scegli cartella di output",
     });
     if (typeof selected === "string" && selected.length > 0) {
       state.options.outputMode = "custom";
@@ -340,19 +334,18 @@ async function applyPreset(presetId: string): Promise<void> {
     ...preset.optionsPatch,
   };
 
-  const compatibleItems = state.queue.filter((item) =>
+  const compatible = state.queue.filter((item) =>
     preset.acceptCategories.includes(item.file.category)
   );
 
-  if (compatibleItems.length > 0) {
-    for (const item of compatibleItems) {
+  if (compatible.length > 0) {
+    for (const item of compatible) {
       item.targetFormat = preset.targetFormat;
       item.activePresetId = preset.id;
     }
+    state.planOpen = false;
     renderApp();
-    showToast(
-      `Preset "${preset.title}" applicato a ${compatibleItems.length} file`
-    );
+    showToast(`Applicato "${preset.title}" a ${compatible.length} file`);
   } else {
     renderApp();
     await browseFiles(preset);
@@ -369,7 +362,6 @@ function getPickerFormats(): FormatOption[] {
       ? getTargetFormatsFor(item.file.category, item.file.detectedFormat)
       : FORMAT_CATALOG;
   } else {
-    // Batch picker: union of valid targets across queue items, prioritizing common ones
     const cats = new Set(state.queue.map((q) => q.file.category));
     if (cats.size === 1) {
       const only = state.queue[0];
@@ -427,12 +419,11 @@ function selectPickerFormat(formatId: string): void {
         updated++;
       }
     }
-    showToast(
-      `Formato ${formatId.toUpperCase()} applicato a ${updated} file compatibili`
-    );
+    showToast(`Impostato ${formatId.toUpperCase()} per ${updated} file`);
   }
   state.picker = null;
   state.pickerQuery = "";
+  state.planOpen = false;
   renderApp();
 }
 
@@ -458,37 +449,55 @@ function renderTopbar(): string {
   const engines = state.capabilities?.engines ?? [];
   const activeCount = engines.filter((e) => e.available).length;
   const hasFfmpeg = engines.some((e) => e.id === "ffmpeg" && e.available);
-  const enginesLabel = state.capabilities
-    ? `Motori (${activeCount}/${engines.length})`
-    : "Motori locali";
 
   return `
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-logo">${ICONS.logo}</div>
-        <div class="brand-text">
-          <span class="brand-title">OmniConverter</span>
-          <span class="brand-tag">100% Locale</span>
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark">${ICONS.logo}</div>
+          <span class="brand-name">OmniConverter</span>
+        </div>
+
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <div class="topbar-tools">
+          <button type="button" class="btn-tool bordered" data-action="browse-files" title="Aggiungi file (Ctrl+O)">
+            ${ICONS.plus}
+            <span>Aggiungi file</span>
+          </button>
+          <button type="button" class="btn-tool" data-action="browse-folder" title="Importa intera cartella">
+            ${ICONS.folderPlus}
+            <span>Cartella</span>
+          </button>
         </div>
       </div>
 
-      <div class="topbar-actions">
+      <div class="topbar-right">
         <button
           type="button"
-          class="pill-btn ${state.enginesOpen ? "active" : ""}"
+          class="btn-tool ${state.enginesOpen ? "active" : ""}"
           data-action="toggle-engines"
-          title="Stato motori di conversione sul sistema"
+          title="Motori locali rilevati"
         >
-          <span class="status-dot ${hasFfmpeg || !state.capabilities ? "" : "warn"}"></span>
-          ${ICONS.cpu}
-          <span>${enginesLabel}</span>
+          <span class="dot ${hasFfmpeg || !state.capabilities ? "" : "warn"}"></span>
+          <span class="tabular">${state.capabilities ? `${activeCount}/${engines.length} motori` : "Motori"}</span>
         </button>
 
         <button
           type="button"
-          class="icon-btn"
+          class="btn-icon ${state.inspectorOpen ? "active" : ""}"
+          data-action="toggle-inspector"
+          title="Pannello opzioni avanzate (Ctrl+,)"
+          aria-label="Apri o chiudi opzioni avanzate"
+        >
+          ${ICONS.panelRight}
+        </button>
+
+        <button
+          type="button"
+          class="btn-icon"
           data-action="toggle-theme"
-          title="${state.theme === "dark" ? "Passa al tema chiaro" : "Passa al tema scuro"}"
+          title="${state.theme === "dark" ? "Tema chiaro" : "Tema scuro"}"
           aria-label="Cambia tema"
         >
           ${state.theme === "dark" ? ICONS.sun : ICONS.moon}
@@ -498,155 +507,166 @@ function renderTopbar(): string {
   `;
 }
 
-function renderPresets(compact: boolean): string {
+function renderLeftRail(): string {
+  const o = state.options;
+  const engines = state.capabilities?.engines ?? [];
+  const coreEngines = engines.slice(0, 2);
+
   return `
-    <section>
-      <div class="section-header">
-        <h2 class="section-title">${ICONS.bolt}<span>Azioni rapide</span></h2>
-        ${
-          !compact
-            ? `<span class="field-hint">Clicca un preset per partire in 1 click</span>`
-            : ""
-        }
-      </div>
-      <div class="presets-grid ${compact ? "compact" : ""}">
+    <aside class="left-rail" aria-label="Flussi rapidi e destinazione">
+      <div class="rail-section">
+        <h2 class="rail-heading">Flussi rapidi</h2>
         ${QUICK_PRESETS.map((preset) => {
           const isActive = state.activePresetId === preset.id;
           return `
             <button
               type="button"
-              class="preset-card cat-${preset.category} ${isActive ? "active" : ""}"
+              class="rail-item ${isActive ? "active" : ""}"
               data-action="apply-preset"
               data-preset-id="${preset.id}"
+              title="${escapeHtml(preset.subtitle)}"
             >
-              <div class="preset-icon cat-tint">${getCategoryIcon(preset.category)}</div>
-              <div class="preset-body">
-                <div class="preset-top">
-                  <span class="preset-title">${escapeHtml(preset.title)}</span>
-                  <span class="preset-badge">${escapeHtml(preset.badge)}</span>
-                </div>
-                <div class="preset-sub">${escapeHtml(preset.subtitle)}</div>
-              </div>
+              <span class="rail-item-main">
+                ${getCategoryIcon(preset.category)}
+                <span class="rail-item-label">${escapeHtml(preset.title)}</span>
+              </span>
+              <span class="rail-item-tag">${escapeHtml(preset.badge)}</span>
             </button>
           `;
         }).join("")}
       </div>
-    </section>
+
+      <div class="rail-section">
+        <h2 class="rail-heading">Destinazione</h2>
+        <div class="rail-output-box">
+          <div
+            class="rail-output-path ${o.outputMode === "custom" ? "mono" : ""}"
+            title="${escapeHtml(o.outputMode === "custom" ? o.customOutputDir : "Stessa cartella del file originale")}"
+          >
+            ${
+              o.outputMode === "custom" && o.customOutputDir
+                ? escapeHtml(o.customOutputDir)
+                : "Stessa del file"
+            }
+          </div>
+          <div class="rail-output-actions">
+            <button type="button" class="rail-link-btn" data-action="pick-output-dir">
+              Scegli cartella
+            </button>
+            ${
+              o.outputMode === "custom"
+                ? `<button type="button" class="rail-link-btn muted" data-action="set-opt" data-key="outputMode" data-value="same">Ripristina</button>`
+                : ""
+            }
+          </div>
+        </div>
+      </div>
+
+      <div class="rail-engines">
+        <h2 class="rail-heading">Motori locali</h2>
+        ${
+          coreEngines.length > 0
+            ? coreEngines
+                .map(
+                  (eng) => `
+              <div class="rail-engine-row">
+                <span class="rail-engine-left">
+                  <span class="dot ${eng.available ? "" : "off"}"></span>
+                  <span>${escapeHtml(eng.name)}</span>
+                </span>
+                <span class="rail-engine-ver">${eng.available ? "OK" : "—"}</span>
+              </div>
+            `
+                )
+                .join("")
+            : `<div class="rail-engine-row"><span class="rail-engine-ver">Rilevamento...</span></div>`
+        }
+        <button
+          type="button"
+          class="rail-link-btn muted"
+          style="text-align: left; padding: 4px 8px;"
+          data-action="toggle-engines"
+        >
+          Tutti i motori (${engines.filter((e) => e.available).length}/${engines.length || 6})
+        </button>
+      </div>
+    </aside>
   `;
 }
 
-function renderEmptyWorkspace(): string {
-  const chips: Array<{ cat: FileCategory; label: string }> = [
-    { cat: "image", label: "Immagini & RAW" },
-    { cat: "video", label: "Video" },
-    { cat: "audio", label: "Audio" },
-    { cat: "document", label: "PDF & Documenti" },
-    { cat: "data", label: "JSON / CSV / YAML" },
-    { cat: "archive", label: "Archivi ZIP / 7z" },
-  ];
-
+function renderEmptyWorkbench(): string {
   return `
-    <section
-      class="dropzone-hero"
-      data-action="browse-files"
-      role="button"
-      tabindex="0"
-      aria-label="Trascina qui i file o clicca per sfogliare"
-    >
-      <div class="dropzone-icon-wrap">${ICONS.upload}</div>
-      <h1 class="dropzone-title">Trascina qui qualsiasi file o cartella</h1>
-      <p class="dropzone-subtitle">
-        Conversioni 100% offline sul tuo PC — nessuna pubblicità, nessun limite di peso, massima privacy.
-      </p>
-      <div class="dropzone-actions">
-        <button type="button" class="btn-primary" data-action="browse-files" data-stop-prop="true">
-          ${ICONS.plus}
-          <span>Scegli file</span>
-        </button>
-        <button type="button" class="btn-secondary" data-action="browse-folder" data-stop-prop="true">
-          ${ICONS.folderPlus}
-          <span>Importa cartella</span>
-        </button>
+    <div class="empty-workbench">
+      <div
+        class="drop-frame"
+        data-action="browse-files"
+        role="button"
+        tabindex="0"
+        aria-label="Trascina file o cartelle oppure clicca per sfogliare"
+      >
+        <div class="drop-frame-icon">${ICONS.upload}</div>
+        <h1 class="drop-frame-title">Trascina file o cartelle qui</h1>
+        <p class="drop-frame-desc">
+          Conversioni eseguite localmente sul tuo computer. Scegli i file dal disco oppure usa uno dei flussi rapidi nella barra a sinistra.
+        </p>
+        <div class="drop-frame-actions">
+          <button type="button" class="btn-primary" data-action="browse-files" data-stop-prop="true">
+            ${ICONS.plus}
+            <span>Scegli file</span>
+          </button>
+          <button type="button" class="btn-secondary" data-action="browse-folder" data-stop-prop="true">
+            ${ICONS.folderPlus}
+            <span>Importa cartella</span>
+          </button>
+        </div>
+        <div class="drop-frame-formats">
+          <span>Immagini · Video · Audio · Documenti · Dati · Archivi</span>
+          <span class="kbd">Ctrl+O</span>
+        </div>
       </div>
-      <div class="category-strip">
-        ${chips
-          .map(
-            (c) => `
-          <span class="cat-chip cat-${c.cat}">
-            <span class="cat-chip-dot" style="background: var(--cat-${c.cat});"></span>
-            <span>${c.label}</span>
-          </span>
-        `
-          )
-          .join("")}
-      </div>
-    </section>
-
-    ${renderPresets(false)}
+    </div>
   `;
 }
 
-function renderQueueWorkspace(): string {
+function renderQueueWorkbench(): string {
   const totalBytes = state.queue.reduce((acc, q) => acc + q.file.sizeBytes, 0);
 
   return `
-    <div class="dropzone-compact" data-action="browse-files" role="button" tabindex="0">
-      <div class="dropzone-compact-left">
-        <div class="dropzone-compact-icon">${ICONS.plus}</div>
-        <div>
-          <strong>Aggiungi altri file</strong> o trascinali ovunque nella finestra
-        </div>
+    <div class="queue-header-bar">
+      <div class="queue-header-left tabular">
+        <span class="queue-header-count">${state.queue.length} ${state.queue.length === 1 ? "file" : "file"}</span>
+        <span class="row-meta-sep">·</span>
+        <span>${formatBytes(totalBytes)}</span>
       </div>
-      <div class="dropzone-actions" style="margin-top: 0;">
-        <button type="button" class="btn-secondary" style="height: 32px; font-size: 12px;" data-action="browse-files" data-stop-prop="true">
-          ${ICONS.upload}
-          <span>File</span>
+
+      <div class="queue-header-right">
+        <button type="button" class="btn-tool bordered" data-action="open-batch-picker" style="height: 26px; font-size: 12px;">
+          <span>Tutti in...</span>
+          ${ICONS.chevronDown}
         </button>
-        <button type="button" class="btn-secondary" style="height: 32px; font-size: 12px;" data-action="browse-folder" data-stop-prop="true">
-          ${ICONS.folderPlus}
-          <span>Cartella</span>
+        <button type="button" class="btn-tool" data-action="clear-queue" style="height: 26px; font-size: 12px;">
+          ${ICONS.trash}
+          <span>Svuota</span>
         </button>
       </div>
     </div>
 
-    ${renderPresets(true)}
-
-    <section class="queue-section">
-      <div class="queue-toolbar">
-        <div class="queue-summary">
-          <span class="queue-count">${state.queue.length} ${state.queue.length === 1 ? "file in coda" : "file in coda"}</span>
-          <span>·</span>
-          <span>${formatBytes(totalBytes)} totali</span>
-        </div>
-
-        <div class="queue-toolbar-actions">
-          <button
-            type="button"
-            class="batch-target-btn"
-            data-action="open-batch-picker"
-          >
-            <span>Converti tutti in...</span>
-            ${ICONS.chevronDown}
-          </button>
-          <button
-            type="button"
-            class="text-danger-btn"
-            data-action="clear-queue"
-          >
-            ${ICONS.trash}
-            <span>Svuota</span>
-          </button>
-        </div>
+    <div class="queue-scroll">
+      <div class="queue-table">
+        ${state.queue.map((item) => renderQueueRow(item)).join("")}
       </div>
 
-      <div class="queue-list">
-        ${state.queue.map((item) => renderQueueCard(item)).join("")}
+      <div class="queue-drop-hint" data-action="browse-files" role="button" tabindex="0">
+        <span>Trascina altri file o cartelle nella finestra per aggiungerli alla coda</span>
+        <span class="kbd">Ctrl+O</span>
       </div>
-    </section>
+    </div>
+
+    ${state.planOpen ? renderInlinePlanStrip() : ""}
   `;
 }
 
-function renderQueueCard(item: QueueItem): string {
+function renderQueueRow(item: QueueItem): string {
   const cat = item.file.category;
   const catMeta = CATEGORY_META[cat];
   const isSelected = state.selectedItemId === item.id;
@@ -660,11 +680,11 @@ function renderQueueCard(item: QueueItem): string {
 
   return `
     <div
-      class="queue-card cat-${cat} ${isSelected ? "selected" : ""}"
+      class="queue-row ${isSelected ? "selected" : ""}"
       data-action="select-item"
       data-item-id="${item.id}"
     >
-      <div class="file-thumb cat-tint">
+      <div class="row-thumb">
         ${
           item.file.previewDataUrl
             ? `<img src="${item.file.previewDataUrl}" alt="" loading="lazy" />`
@@ -672,40 +692,39 @@ function renderQueueCard(item: QueueItem): string {
         }
       </div>
 
-      <div class="file-meta">
-        <div class="file-name-row">
-          <span class="file-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
-        </div>
-        <div class="file-sub-row">
-          <span class="file-cat-pill cat-tint">${escapeHtml(catMeta.shortLabel)}</span>
+      <div class="row-info">
+        <div class="row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</div>
+        <div class="row-meta tabular">
+          <span>${escapeHtml(catMeta.shortLabel)}</span>
+          <span class="row-meta-sep">·</span>
           <span>${formatBytes(item.file.sizeBytes)}</span>
-          <span>·</span>
-          <span class="file-pipeline-hint" title="${escapeHtml(pipelineSummary)}">${escapeHtml(pipelineSummary)}</span>
+          <span class="row-meta-sep">·</span>
+          <span class="row-pipeline" title="${escapeHtml(pipelineSummary)}">${escapeHtml(pipelineSummary)}</span>
         </div>
       </div>
 
-      <div class="conversion-flow" data-stop-prop="true">
-        <span class="fmt-source-badge">${escapeHtml(srcLabel)}</span>
-        <span class="flow-arrow">${ICONS.arrowRight}</span>
+      <div class="row-conversion" data-stop-prop="true">
+        <span class="ext-src">${escapeHtml(srcLabel)}</span>
+        <span class="ext-arrow">${ICONS.arrowRight}</span>
         <button
           type="button"
-          class="fmt-picker-trigger"
+          class="ext-target-btn"
           data-action="open-item-picker"
           data-item-id="${item.id}"
-          title="Scegli formato di destinazione"
+          title="Scegli formato di output"
         >
           <span>${escapeHtml(item.targetFormat.toUpperCase())}</span>
           ${ICONS.chevronDown}
         </button>
       </div>
 
-      <div class="card-actions" data-stop-prop="true">
+      <div class="row-actions" data-stop-prop="true">
         <button
           type="button"
-          class="card-icon-btn"
+          class="btn-icon"
           data-action="focus-item-options"
           data-item-id="${item.id}"
-          title="Opzioni avanzate per questa categoria"
+          title="Apri opzioni avanzate"
         >
           ${ICONS.sliders}
         </button>
@@ -713,7 +732,7 @@ function renderQueueCard(item: QueueItem): string {
           item.file.parentDir
             ? `<button
                 type="button"
-                class="card-icon-btn"
+                class="btn-icon"
                 data-action="reveal-file"
                 data-path="${escapeHtml(item.file.path)}"
                 title="Mostra nella cartella"
@@ -724,7 +743,7 @@ function renderQueueCard(item: QueueItem): string {
         }
         <button
           type="button"
-          class="card-icon-btn danger"
+          class="btn-icon danger"
           data-action="remove-item"
           data-item-id="${item.id}"
           title="Rimuovi dalla coda"
@@ -736,45 +755,55 @@ function renderQueueCard(item: QueueItem): string {
   `;
 }
 
-function renderDrawerBody(): string {
+function renderInlinePlanStrip(): string {
+  return `
+    <div class="plan-strip" role="region" aria-label="Riepilogo piano di conversione">
+      <div class="plan-strip-head">
+        <span class="plan-strip-title">Piano pronto (${state.queue.length} ${state.queue.length === 1 ? "file" : "file"})</span>
+        <button type="button" class="btn-icon" data-action="close-plan" title="Chiudi anteprima">${ICONS.x}</button>
+      </div>
+      <p class="plan-strip-note">
+        Coda, rilevamento formati e parametri sono verificati. Nello <strong>Step 3</strong> colleghiamo il motore Rust (Immagini + Dati) e nello <strong>Step 4</strong> FFmpeg (Video + Audio) per scrivere i file su disco.
+      </p>
+      <div class="plan-rows">
+        ${state.queue
+          .map(
+            (item) => `
+          <div class="plan-item">
+            <span class="plan-item-path" title="${escapeHtml(buildOutputPreviewPath(item))}">${escapeHtml(buildOutputPreviewPath(item))}</span>
+            <span class="plan-item-route">${escapeHtml(item.file.detectedFormat.toUpperCase())} → ${escapeHtml(item.targetFormat.toUpperCase())}</span>
+          </div>
+        `
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderInspectorFields(): string {
   const o = state.options;
 
-  if (state.drawerTab === "general") {
+  if (state.inspectorTab === "general") {
     return `
-      <div class="field-group">
-        <span class="field-label">Cartella di destinazione</span>
+      <div class="field">
+        <span class="field-label">Cartella di output</span>
         <div class="segmented">
-          <button
-            type="button"
-            class="seg-btn ${o.outputMode === "same" ? "active" : ""}"
-            data-action="set-opt"
-            data-key="outputMode"
-            data-value="same"
-          >Stessa del file</button>
-          <button
-            type="button"
-            class="seg-btn ${o.outputMode === "custom" ? "active" : ""}"
-            data-action="set-opt"
-            data-key="outputMode"
-            data-value="custom"
-          >Personalizzata</button>
+          <button type="button" class="seg-btn ${o.outputMode === "same" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="same">Stessa del file</button>
+          <button type="button" class="seg-btn ${o.outputMode === "custom" ? "active" : ""}" data-action="set-opt" data-key="outputMode" data-value="custom">Personalizzata</button>
         </div>
         ${
           o.outputMode === "custom"
-            ? `<div class="folder-row">
-                <div class="folder-path-box" title="${escapeHtml(o.customOutputDir)}">
-                  ${escapeHtml(o.customOutputDir || "Nessuna cartella selezionata")}
-                </div>
-                <button type="button" class="btn-secondary" style="height: 34px; padding: 0 11px;" data-action="pick-output-dir">
-                  ${ICONS.folder}
-                </button>
+            ? `<div class="folder-inline">
+                <div class="folder-display" title="${escapeHtml(o.customOutputDir)}">${escapeHtml(o.customOutputDir || "Nessuna cartella")}</div>
+                <button type="button" class="btn-tool bordered" data-action="pick-output-dir" title="Sfoglia">${ICONS.folder}</button>
               </div>`
-            : `<span class="field-hint">I file convertiti verranno salvati accanto agli originali.</span>`
+            : `<span class="field-help">I file convertiti vengono creati nella cartella di origine.</span>`
         }
       </div>
 
-      <div class="field-group">
-        <span class="field-label">Se il file esiste già</span>
+      <div class="field">
+        <span class="field-label">Conflitto nome file</span>
         <div class="segmented">
           <button type="button" class="seg-btn ${o.overwritePolicy === "suffix" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="suffix">Suffisso</button>
           <button type="button" class="seg-btn ${o.overwritePolicy === "overwrite" ? "active" : ""}" data-action="set-opt" data-key="overwritePolicy" data-value="overwrite">Sovrascrivi</button>
@@ -784,33 +813,33 @@ function renderDrawerBody(): string {
 
       ${
         o.overwritePolicy === "suffix"
-          ? `<div class="field-group">
-              <label class="field-label" for="opt-suffix">Suffisso nome file</label>
+          ? `<div class="field">
+              <label class="field-label" for="opt-suffix">Suffisso</label>
               <input
                 id="opt-suffix"
-                class="input-control"
+                class="input-box"
                 type="text"
                 value="${escapeHtml(o.filenameSuffix)}"
                 data-live-opt="filenameSuffix"
                 placeholder="_converted"
               />
-              <span class="field-hint">Es. foto${escapeHtml(o.filenameSuffix)}.webp</span>
+              <span class="field-help">Esempio: immagine${escapeHtml(o.filenameSuffix)}.webp</span>
             </div>`
           : ""
       }
     `;
   }
 
-  if (state.drawerTab === "image") {
+  if (state.inspectorTab === "image") {
     return `
-      <div class="field-group">
-        <div class="field-label-row">
-          <label class="field-label" for="opt-img-quality">Qualità compressione</label>
-          <span class="field-value" id="val-imageQuality">${o.imageQuality}%</span>
+      <div class="field">
+        <div class="field-head">
+          <label class="field-label" for="opt-img-quality">Qualità</label>
+          <span class="field-val tabular" id="val-imageQuality">${o.imageQuality}%</span>
         </div>
         <input
           id="opt-img-quality"
-          class="range-control"
+          class="range-input"
           type="range"
           min="10"
           max="100"
@@ -818,10 +847,9 @@ function renderDrawerBody(): string {
           value="${o.imageQuality}"
           data-live-range="imageQuality"
         />
-        <span class="field-hint">80–90% è il miglior equilibrio tra peso e nitidezza.</span>
       </div>
 
-      <div class="field-group">
+      <div class="field">
         <span class="field-label">Ridimensionamento</span>
         <div class="segmented">
           <button type="button" class="seg-btn ${o.imageResizeMode === "original" ? "active" : ""}" data-action="set-opt" data-key="imageResizeMode" data-value="original">Originale</button>
@@ -832,14 +860,14 @@ function renderDrawerBody(): string {
 
       ${
         o.imageResizeMode === "maxWidth"
-          ? `<div class="field-group">
-              <div class="field-label-row">
-                <label class="field-label" for="opt-max-width">Larghezza massima (px)</label>
-                <span class="field-value" id="val-imageMaxWidth">${o.imageMaxWidth} px</span>
+          ? `<div class="field">
+              <div class="field-head">
+                <label class="field-label" for="opt-max-width">Larghezza massima</label>
+                <span class="field-val tabular" id="val-imageMaxWidth">${o.imageMaxWidth} px</span>
               </div>
               <input
                 id="opt-max-width"
-                class="input-control"
+                class="input-box"
                 type="number"
                 min="64"
                 max="8192"
@@ -853,14 +881,14 @@ function renderDrawerBody(): string {
 
       ${
         o.imageResizeMode === "scale"
-          ? `<div class="field-group">
-              <div class="field-label-row">
-                <label class="field-label" for="opt-scale">Percentuale scala</label>
-                <span class="field-value" id="val-imageScalePercent">${o.imageScalePercent}%</span>
+          ? `<div class="field">
+              <div class="field-head">
+                <label class="field-label" for="opt-scale">Fattore scala</label>
+                <span class="field-val tabular" id="val-imageScalePercent">${o.imageScalePercent}%</span>
               </div>
               <input
                 id="opt-scale"
-                class="range-control"
+                class="range-input"
                 type="range"
                 min="10"
                 max="200"
@@ -872,46 +900,46 @@ function renderDrawerBody(): string {
           : ""
       }
 
-      <button type="button" class="toggle-row" data-action="toggle-opt" data-key="stripMetadata">
-        <div class="toggle-text">
-          <span class="toggle-title">Rimuovi metadati EXIF</span>
-          <span class="toggle-desc">Elimina GPS, fotocamera e data per privacy</span>
+      <button type="button" class="switch-row" data-action="toggle-opt" data-key="stripMetadata">
+        <div class="switch-copy">
+          <span class="switch-title">Rimuovi metadati EXIF</span>
+          <span class="switch-desc">Elimina posizione GPS, fotocamera e data</span>
         </div>
-        <span class="switch ${o.stripMetadata ? "on" : ""}"></span>
+        <span class="switch-track ${o.stripMetadata ? "on" : ""}"></span>
       </button>
     `;
   }
 
-  if (state.drawerTab === "media") {
+  if (state.inspectorTab === "media") {
     return `
-      <div class="field-group">
-        <span class="field-label">Velocità / Qualità Video (FFmpeg)</span>
+      <div class="field">
+        <span class="field-label">Profilo codifica video</span>
         <div class="segmented">
           <button type="button" class="seg-btn ${o.videoPreset === "fast" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="fast">Veloce</button>
           <button type="button" class="seg-btn ${o.videoPreset === "balanced" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="balanced">Bilanciato</button>
-          <button type="button" class="seg-btn ${o.videoPreset === "quality" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="quality">Massima</button>
+          <button type="button" class="seg-btn ${o.videoPreset === "quality" ? "active" : ""}" data-action="set-opt" data-key="videoPreset" data-value="quality">Qualità</button>
         </div>
       </div>
 
-      <div class="field-group">
-        <label class="field-label" for="opt-video-res">Risoluzione Video</label>
-        <select id="opt-video-res" class="select-control" data-select-opt="videoResolution">
-          <option value="original" ${o.videoResolution === "original" ? "selected" : ""}>Mantieni originale</option>
-          <option value="2160p" ${o.videoResolution === "2160p" ? "selected" : ""}>4K (2160p)</option>
-          <option value="1080p" ${o.videoResolution === "1080p" ? "selected" : ""}>Full HD (1080p)</option>
-          <option value="720p" ${o.videoResolution === "720p" ? "selected" : ""}>HD (720p)</option>
-          <option value="480p" ${o.videoResolution === "480p" ? "selected" : ""}>Compatto (480p)</option>
+      <div class="field">
+        <label class="field-label" for="opt-video-res">Risoluzione</label>
+        <select id="opt-video-res" class="select-box" data-select-opt="videoResolution">
+          <option value="original" ${o.videoResolution === "original" ? "selected" : ""}>Originale</option>
+          <option value="2160p" ${o.videoResolution === "2160p" ? "selected" : ""}>2160p (4K)</option>
+          <option value="1080p" ${o.videoResolution === "1080p" ? "selected" : ""}>1080p (Full HD)</option>
+          <option value="720p" ${o.videoResolution === "720p" ? "selected" : ""}>720p (HD)</option>
+          <option value="480p" ${o.videoResolution === "480p" ? "selected" : ""}>480p</option>
         </select>
       </div>
 
-      <div class="field-group">
-        <div class="field-label-row">
-          <label class="field-label" for="opt-target-mb">Limite peso target (MB)</label>
-          <span class="field-value">${o.videoTargetMb ? `${o.videoTargetMb} MB` : "Nessuno"}</span>
+      <div class="field">
+        <div class="field-head">
+          <label class="field-label" for="opt-target-mb">Limite peso (MB)</label>
+          <span class="field-val tabular">${o.videoTargetMb ? `${o.videoTargetMb} MB` : "Nessuno"}</span>
         </div>
         <input
           id="opt-target-mb"
-          class="input-control"
+          class="input-box"
           type="number"
           min="1"
           max="4096"
@@ -922,8 +950,8 @@ function renderDrawerBody(): string {
         />
       </div>
 
-      <div class="field-group">
-        <span class="field-label">Bitrate Audio</span>
+      <div class="field">
+        <span class="field-label">Bitrate audio</span>
         <div class="segmented">
           ${(["128k", "192k", "256k", "320k"] as const)
             .map(
@@ -933,27 +961,27 @@ function renderDrawerBody(): string {
         </div>
       </div>
 
-      <button type="button" class="toggle-row" data-action="toggle-opt" data-key="streamCopy">
-        <div class="toggle-text">
-          <span class="toggle-title">Stream Copy (Remux istantaneo)</span>
-          <span class="toggle-desc">Cambia contenitore senza ricodificare (es. MKV → MP4)</span>
+      <button type="button" class="switch-row" data-action="toggle-opt" data-key="streamCopy">
+        <div class="switch-copy">
+          <span class="switch-title">Stream copy (Remux)</span>
+          <span class="switch-desc">Cambia contenitore senza ricodificare</span>
         </div>
-        <span class="switch ${o.streamCopy ? "on" : ""}"></span>
+        <span class="switch-track ${o.streamCopy ? "on" : ""}"></span>
       </button>
     `;
   }
 
   return `
-    <button type="button" class="toggle-row" data-action="toggle-opt" data-key="dataPrettyPrint">
-      <div class="toggle-text">
-        <span class="toggle-title">Pretty-Print JSON / YAML / XML</span>
-        <span class="toggle-desc">Output indentato e leggibile (oppure minificato)</span>
+    <button type="button" class="switch-row" data-action="toggle-opt" data-key="dataPrettyPrint">
+      <div class="switch-copy">
+        <span class="switch-title">Output formattato</span>
+        <span class="switch-desc">Indenta JSON, YAML e XML</span>
       </div>
-      <span class="switch ${o.dataPrettyPrint ? "on" : ""}"></span>
+      <span class="switch-track ${o.dataPrettyPrint ? "on" : ""}"></span>
     </button>
 
-    <div class="field-group">
-      <span class="field-label">Separatore CSV</span>
+    <div class="field">
+      <span class="field-label">Delimitatore CSV</span>
       <div class="segmented">
         <button type="button" class="seg-btn ${o.csvDelimiter === "," ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=",">Virgola (,)</button>
         <button type="button" class="seg-btn ${o.csvDelimiter === ";" ? "active" : ""}" data-action="set-opt" data-key="csvDelimiter" data-value=";">Punto e v. (;)</button>
@@ -961,18 +989,18 @@ function renderDrawerBody(): string {
       </div>
     </div>
 
-    <div class="field-group">
+    <div class="field">
       <span class="field-label">Compressione PDF</span>
       <div class="segmented">
         <button type="button" class="seg-btn ${o.pdfCompression === "none" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="none">Nessuna</button>
-        <button type="button" class="seg-btn ${o.pdfCompression === "balanced" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="balanced">Bilanciata</button>
+        <button type="button" class="seg-btn ${o.pdfCompression === "balanced" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="balanced">Media</button>
         <button type="button" class="seg-btn ${o.pdfCompression === "strong" ? "active" : ""}" data-action="set-opt" data-key="pdfCompression" data-value="strong">Forte</button>
       </div>
     </div>
   `;
 }
 
-function renderAdvancedDrawer(): string {
+function renderInspector(): string {
   const focusItem = getSelectedOrFirstItem();
   const previewText = focusItem
     ? describePipeline(
@@ -981,37 +1009,35 @@ function renderAdvancedDrawer(): string {
         focusItem.file.category,
         state.options
       )
-    : "Aggiungi un file per vedere in tempo reale la pipeline di conversione.";
+    : "Seleziona o aggiungi un file per vedere la pipeline.";
 
   return `
-    <aside class="advanced-drawer ${state.advancedOpen ? "open" : ""}" aria-label="Opzioni avanzate">
-      <div class="drawer-inner">
-        <div class="drawer-header">
-          <h3 class="drawer-title">${ICONS.sliders}<span>Opzioni avanzate</span></h3>
-          <button type="button" class="card-icon-btn" data-action="toggle-advanced" title="Chiudi pannello">
-            ${ICONS.x}
-          </button>
+    <aside class="inspector-pane ${state.inspectorOpen ? "open" : ""}" aria-label="Opzioni avanzate">
+      <div class="inspector-inner">
+        <div class="inspector-header">
+          <h3 class="inspector-title">Opzioni avanzate</h3>
+          <button type="button" class="btn-icon" data-action="toggle-inspector" title="Chiudi">${ICONS.x}</button>
         </div>
 
-        <div class="drawer-tabs">
-          <button type="button" class="drawer-tab ${state.drawerTab === "general" ? "active" : ""}" data-action="set-drawer-tab" data-tab="general">Generali</button>
-          <button type="button" class="drawer-tab ${state.drawerTab === "image" ? "active" : ""}" data-action="set-drawer-tab" data-tab="image">Immagini</button>
-          <button type="button" class="drawer-tab ${state.drawerTab === "media" ? "active" : ""}" data-action="set-drawer-tab" data-tab="media">Media</button>
-          <button type="button" class="drawer-tab ${state.drawerTab === "data" ? "active" : ""}" data-action="set-drawer-tab" data-tab="data">Dati/Doc</button>
+        <div class="inspector-tabs">
+          <button type="button" class="inspector-tab ${state.inspectorTab === "general" ? "active" : ""}" data-action="set-inspector-tab" data-tab="general">Output</button>
+          <button type="button" class="inspector-tab ${state.inspectorTab === "image" ? "active" : ""}" data-action="set-inspector-tab" data-tab="image">Immagini</button>
+          <button type="button" class="inspector-tab ${state.inspectorTab === "media" ? "active" : ""}" data-action="set-inspector-tab" data-tab="media">Media</button>
+          <button type="button" class="inspector-tab ${state.inspectorTab === "data" ? "active" : ""}" data-action="set-inspector-tab" data-tab="data">Dati</button>
         </div>
 
-        <div class="drawer-content">
-          ${renderDrawerBody()}
+        <div class="inspector-body">
+          ${renderInspectorFields()}
 
-          <div class="pipeline-preview-box">
-            <span class="pipeline-preview-label">Anteprima pipeline${focusItem ? ` · ${escapeHtml(focusItem.file.name)}` : ""}</span>
-            <div class="pipeline-preview-code" id="pipeline-preview-live">${escapeHtml(previewText)}</div>
+          <div class="pipeline-box">
+            <span class="pipeline-label">Pipeline${focusItem ? ` · ${escapeHtml(focusItem.file.name)}` : ""}</span>
+            <div class="pipeline-code" id="pipeline-preview-live">${escapeHtml(previewText)}</div>
           </div>
         </div>
 
-        <div class="drawer-footer">
-          <button type="button" class="reset-link" data-action="reset-options">Ripristina predefiniti</button>
-          <span class="field-hint">Ctrl + ,</span>
+        <div class="inspector-footer">
+          <button type="button" class="rail-link-btn muted" data-action="reset-options">Ripristina predefiniti</button>
+          <span class="kbd">Ctrl+,</span>
         </div>
       </div>
     </aside>
@@ -1020,45 +1046,47 @@ function renderAdvancedDrawer(): string {
 
 function renderBottomBar(): string {
   const modified = countModifiedOptions();
-  const outputLabel =
-    state.options.outputMode === "custom" && state.options.customOutputDir
-      ? state.options.customOutputDir
-      : "Salva nella stessa cartella";
   const count = state.queue.length;
+  const totalBytes = state.queue.reduce((acc, q) => acc + q.file.sizeBytes, 0);
+  const activePreset = QUICK_PRESETS.find((p) => p.id === state.activePresetId);
 
   return `
     <footer class="bottom-bar">
-      <div class="bottom-left">
-        <button
-          type="button"
-          class="output-pill"
-          data-action="pick-output-dir"
-          title="Scegli cartella di destinazione (${escapeHtml(outputLabel)})"
-        >
-          ${ICONS.folder}
-          <span class="output-pill-text">${escapeHtml(outputLabel)}</span>
-        </button>
+      <div class="bottom-status tabular">
+        <span>${
+          count === 0
+            ? "Pronto — nessun file in coda"
+            : `Pronto · ${count} ${count === 1 ? "file" : "file"} · ${formatBytes(totalBytes)}`
+        }</span>
+        ${
+          activePreset
+            ? `<span class="active-preset-tag">
+                <span>${escapeHtml(activePreset.title)}</span>
+                <button type="button" data-action="clear-preset" title="Rimuovi preset">${ICONS.x}</button>
+              </span>`
+            : ""
+        }
       </div>
 
-      <div class="bottom-right">
+      <div class="bottom-actions">
         <button
           type="button"
-          class="pill-btn ${state.advancedOpen ? "active" : ""}"
-          data-action="toggle-advanced"
-          style="height: 40px;"
+          class="btn-tool bordered ${state.inspectorOpen ? "active" : ""}"
+          data-action="toggle-inspector"
+          style="height: 34px;"
         >
           ${ICONS.sliders}
           <span>Avanzate</span>
-          ${modified > 0 ? `<span class="badge-counter">${modified}</span>` : ""}
+          ${modified > 0 ? `<span class="opt-count">${modified}</span>` : ""}
         </button>
 
         <button
           type="button"
-          class="convert-cta"
+          class="btn-primary"
           data-action="start-conversion"
           ${count === 0 ? "disabled" : ""}
         >
-          ${ICONS.sparkles}
+          ${ICONS.play}
           <span>${count === 0 ? "Converti" : count === 1 ? "Converti 1 file" : `Converti ${count} file`}</span>
         </button>
       </div>
@@ -1073,21 +1101,22 @@ function renderEnginesPopover(): string {
 
   return `
     <div class="popover-backdrop" data-action="close-popovers"></div>
-    <div class="engines-popover" role="dialog" aria-label="Motori di conversione">
-      <div class="engines-popover-head">
-        <span class="engines-popover-title">Motori locali rilevati</span>
-        <span class="engines-os-tag">${caps ? `${caps.os} · ${caps.arch}` : "rilevamento..."}</span>
+    <div class="engines-popover" role="dialog" aria-label="Motori di conversione locali">
+      <div class="engines-head">
+        <span class="engines-title">Motori di conversione</span>
+        <span class="engines-os">${caps ? `${caps.os}/${caps.arch}` : "—"}</span>
       </div>
       ${engines
         .map(
           (eng) => `
         <div class="engine-row">
-          <div class="engine-info">
+          <div style="min-width: 0;">
             <div class="engine-name">${escapeHtml(eng.name)}</div>
-            <div class="engine-role">${escapeHtml(eng.version ?? eng.role)}</div>
+            <div class="engine-sub">${escapeHtml(eng.version ?? eng.role)}</div>
           </div>
-          <span class="engine-state ${eng.available ? "ok" : "off"}">
-            ${eng.available ? "Pronto" : "Opzionale"}
+          <span class="engine-status ${eng.available ? "ok" : ""}">
+            <span class="dot ${eng.available ? "" : "off"}"></span>
+            <span>${eng.available ? "Pronto" : "Opzionale"}</span>
           </span>
         </div>
       `
@@ -1100,8 +1129,8 @@ function renderEnginesPopover(): string {
 function renderFormatPickerPopover(): string {
   if (!state.picker) return "";
   const { anchorRect } = state.picker;
-  const popW = 280;
-  const popMaxH = 350;
+  const popW = 272;
+  const popMaxH = 340;
   const spaceBelow = window.innerHeight - anchorRect.bottom;
   const top =
     spaceBelow > 240
@@ -1119,15 +1148,15 @@ function renderFormatPickerPopover(): string {
       id="format-popover"
       style="top: ${Math.round(top)}px; left: ${Math.round(left)}px;"
       role="dialog"
-      aria-label="Scegli formato"
+      aria-label="Seleziona formato di destinazione"
     >
-      <div class="popover-search-wrap">
+      <div class="popover-search-row">
         ${ICONS.search}
         <input
           id="format-picker-search"
-          class="popover-search"
+          class="popover-search-input"
           type="text"
-          placeholder="Cerca formato (es. webp, mp3, pdf...)"
+          placeholder="Cerca formato (webp, mp3, pdf...)"
           value="${escapeHtml(state.pickerQuery)}"
           autocomplete="off"
         />
@@ -1142,7 +1171,7 @@ function renderFormatPickerPopover(): string {
 function renderFormatPickerListItems(): string {
   const formats = getPickerFormats();
   if (formats.length === 0) {
-    return `<div class="popover-empty">Nessun formato trovato per "${escapeHtml(state.pickerQuery)}"</div>`;
+    return `<div class="popover-empty">Nessun formato per "${escapeHtml(state.pickerQuery)}"</div>`;
   }
 
   const pickerItemId =
@@ -1151,7 +1180,6 @@ function renderFormatPickerListItems(): string {
     ? state.queue.find((q) => q.id === pickerItemId)
     : null;
 
-  // Group by category
   const groups = new Map<FileCategory, FormatOption[]>();
   for (const fmt of formats) {
     const arr = groups.get(fmt.category) ?? [];
@@ -1162,76 +1190,36 @@ function renderFormatPickerListItems(): string {
   let flatIdx = 0;
   let html = "";
   for (const [cat, list] of groups.entries()) {
-    html += `<div class="popover-group-title">${escapeHtml(CATEGORY_META[cat].label)}</div>`;
+    html += `<div class="popover-group">${escapeHtml(CATEGORY_META[cat].label)}</div>`;
     for (const fmt of list) {
       const isSelected = currentItem?.targetFormat === fmt.id;
       const isHighlighted = flatIdx === state.pickerHighlightIndex;
       html += `
         <button
           type="button"
-          class="popover-item ${isSelected ? "active" : ""} ${isHighlighted ? "highlighted" : ""}"
+          class="popover-option ${isSelected ? "active" : ""} ${isHighlighted ? "highlighted" : ""}"
           data-action="choose-format"
           data-format-id="${fmt.id}"
           data-flat-idx="${flatIdx}"
         >
-          <div class="popover-item-left">
-            <div class="popover-item-top">
-              <span class="popover-fmt-code">${escapeHtml(fmt.label)}</span>
+          <div class="popover-option-copy">
+            <div class="popover-option-top">
+              <span class="popover-code">${escapeHtml(fmt.label)}</span>
               ${
                 fmt.multiHopVia
-                  ? `<span class="popover-hop-tag">via ${escapeHtml(fmt.multiHopVia)}</span>`
+                  ? `<span class="popover-hop">via ${escapeHtml(fmt.multiHopVia)}</span>`
                   : ""
               }
             </div>
-            <span class="popover-fmt-desc">${escapeHtml(fmt.description)}</span>
+            <span class="popover-desc">${escapeHtml(fmt.description)}</span>
           </div>
-          ${isSelected ? `<span style="color: var(--accent); width: 15px;">${ICONS.check}</span>` : ""}
+          ${isSelected ? `<span style="color: var(--accent-text); width: 14px;">${ICONS.check}</span>` : ""}
         </button>
       `;
       flatIdx++;
     }
   }
   return html;
-}
-
-function renderPlanModal(): string {
-  if (!state.planModalOpen) return "";
-  return `
-    <div class="modal-backdrop" data-action="close-plan-modal">
-      <div class="modal-card" data-stop-prop="true" role="dialog" aria-modal="true">
-        <div class="modal-header">
-          <h3 class="modal-title">${ICONS.sparkles}<span>Piano di conversione pronto</span></h3>
-          <button type="button" class="card-icon-btn" data-action="close-plan-modal">${ICONS.x}</button>
-        </div>
-        <div class="modal-body">
-          <div class="modal-note">
-            L'interfaccia, il rilevamento file e la coda dello <strong>Step 2</strong> funzionano correttamente.
-            Nel prossimo <strong>Step 3</strong> colleghiamo il motore Rust nativo (Immagini + Dati) e nello <strong>Step 4</strong> FFmpeg (Video + Audio) per eseguire queste conversioni reali su disco!
-          </div>
-          <div class="plan-list">
-            ${state.queue
-              .map(
-                (item) => `
-              <div class="plan-row">
-                <div style="min-width: 0;">
-                  <div class="plan-row-name">${escapeHtml(item.file.name)}</div>
-                  <div class="field-hint" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escapeHtml(buildOutputPreviewPath(item))}">
-                    → ${escapeHtml(buildOutputPreviewPath(item))}
-                  </div>
-                </div>
-                <span class="plan-row-route">${escapeHtml(item.file.detectedFormat.toUpperCase())} → ${escapeHtml(item.targetFormat.toUpperCase())}</span>
-              </div>
-            `
-              )
-              .join("")}
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn-primary" data-action="close-plan-modal">Perfetto, capito</button>
-        </div>
-      </div>
-    </div>
-  `;
 }
 
 function renderApp(): void {
@@ -1241,28 +1229,26 @@ function renderApp(): void {
   root.innerHTML = `
     ${renderTopbar()}
 
-    <div class="workspace-body">
-      <main class="main-scroll">
-        <div class="main-container">
-          ${state.queue.length === 0 ? renderEmptyWorkspace() : renderQueueWorkspace()}
-        </div>
+    <div class="workbench-body">
+      ${renderLeftRail()}
+      <main class="workbench-main">
+        ${state.queue.length === 0 ? renderEmptyWorkbench() : renderQueueWorkbench()}
       </main>
-      ${renderAdvancedDrawer()}
+      ${renderInspector()}
     </div>
 
     ${renderBottomBar()}
 
     <div class="drag-overlay ${state.isDragging ? "visible" : ""}" id="drag-overlay" aria-hidden="true">
-      <div class="drag-overlay-box">
+      <div class="drag-box">
         ${ICONS.upload}
-        <h2 class="drag-overlay-title">Rilascia qui i tuoi file</h2>
-        <p class="drag-overlay-sub">Supporta file singoli, selezioni multiple e intere cartelle</p>
+        <h2 class="drag-title">Rilascia per aggiungere alla coda</h2>
+        <p class="drag-sub">Supporta file singoli, selezioni multiple e cartelle</p>
       </div>
     </div>
 
     ${renderEnginesPopover()}
     ${renderFormatPickerPopover()}
-    ${renderPlanModal()}
     <div class="toast-stack" id="toast-stack"></div>
   `;
 
@@ -1294,7 +1280,7 @@ function updateLivePipelinePreview(): void {
 }
 
 /* ==========================================================================
-   Event Delegation & Native Tauri Hooks
+   Events & Native Tauri Bindings
    ========================================================================== */
 
 function setupEventListeners(): void {
@@ -1308,7 +1294,10 @@ function setupEventListeners(): void {
     const actionEl = target.closest<HTMLElement>("[data-action]");
     if (!actionEl) return;
 
-    if (actionEl.dataset.stopProp === "true" || target.closest("[data-stop-prop='true']")) {
+    if (
+      actionEl.dataset.stopProp === "true" ||
+      target.closest("[data-stop-prop='true']")
+    ) {
       ev.stopPropagation();
     }
 
@@ -1343,6 +1332,10 @@ function setupEventListeners(): void {
         if (presetId) void applyPreset(presetId);
         break;
       }
+      case "clear-preset":
+        state.activePresetId = null;
+        renderApp();
+        break;
       case "select-item": {
         const itemId = actionEl.dataset.itemId;
         if (itemId && state.selectedItemId !== itemId) {
@@ -1358,6 +1351,7 @@ function setupEventListeners(): void {
           if (state.selectedItemId === itemId) {
             state.selectedItemId = state.queue[0]?.id ?? null;
           }
+          if (state.queue.length === 0) state.planOpen = false;
           renderApp();
         }
         break;
@@ -1366,6 +1360,7 @@ function setupEventListeners(): void {
         state.queue = [];
         state.selectedItemId = null;
         state.activePresetId = null;
+        state.planOpen = false;
         renderApp();
         showToast("Coda svuotata");
         break;
@@ -1379,8 +1374,8 @@ function setupEventListeners(): void {
         const item = state.queue.find((q) => q.id === itemId);
         if (item) {
           state.selectedItemId = item.id;
-          state.drawerTab = drawerTabForCategory(item.file.category);
-          state.advancedOpen = true;
+          state.inspectorTab = inspectorTabForCategory(item.file.category);
+          state.inspectorOpen = true;
           renderApp();
         }
         break;
@@ -1400,7 +1395,7 @@ function setupEventListeners(): void {
         }
         break;
       }
-      case "open-batch-picker": {
+      case "open-batch-picker":
         state.enginesOpen = false;
         state.pickerQuery = "";
         state.pickerHighlightIndex = 0;
@@ -1410,20 +1405,19 @@ function setupEventListeners(): void {
         };
         renderApp();
         break;
-      }
       case "choose-format": {
         const fmtId = actionEl.dataset.formatId;
         if (fmtId) selectPickerFormat(fmtId);
         break;
       }
-      case "toggle-advanced":
-        state.advancedOpen = !state.advancedOpen;
+      case "toggle-inspector":
+        state.inspectorOpen = !state.inspectorOpen;
         renderApp();
         break;
-      case "set-drawer-tab": {
-        const tab = actionEl.dataset.tab as DrawerTab | undefined;
+      case "set-inspector-tab": {
+        const tab = actionEl.dataset.tab as InspectorTab | undefined;
         if (tab) {
-          state.drawerTab = tab;
+          state.inspectorTab = tab;
           renderApp();
         }
         break;
@@ -1450,22 +1444,21 @@ function setupEventListeners(): void {
         state.options = { ...DEFAULT_ADVANCED_OPTIONS };
         state.activePresetId = null;
         renderApp();
-        showToast("Opzioni ripristinate ai valori predefiniti");
+        showToast("Opzioni ripristinate");
         break;
       case "start-conversion":
         if (state.queue.length > 0) {
-          state.planModalOpen = true;
+          state.planOpen = !state.planOpen;
           renderApp();
         }
         break;
-      case "close-plan-modal":
-        state.planModalOpen = false;
+      case "close-plan":
+        state.planOpen = false;
         renderApp();
         break;
     }
   });
 
-  // Live input handlers (search popover, range sliders, number/text inputs)
   root.addEventListener("input", (ev) => {
     const target = ev.target as HTMLInputElement | null;
     if (!target) return;
@@ -1474,9 +1467,7 @@ function setupEventListeners(): void {
       state.pickerQuery = target.value;
       state.pickerHighlightIndex = 0;
       const listEl = document.getElementById("format-popover-list");
-      if (listEl) {
-        listEl.innerHTML = renderFormatPickerListItems();
-      }
+      if (listEl) listEl.innerHTML = renderFormatPickerListItems();
       return;
     }
 
@@ -1541,7 +1532,6 @@ function setupEventListeners(): void {
     }
   });
 
-  // Global keyboard shortcuts & format picker keyboard navigation
   window.addEventListener("keydown", (ev) => {
     if (state.picker) {
       const formats = getPickerFormats();
@@ -1577,14 +1567,14 @@ function setupEventListeners(): void {
     }
 
     if (ev.key === "Escape") {
-      if (state.planModalOpen) {
-        state.planModalOpen = false;
+      if (state.planOpen) {
+        state.planOpen = false;
         renderApp();
       } else if (state.enginesOpen) {
         state.enginesOpen = false;
         renderApp();
-      } else if (state.advancedOpen) {
-        state.advancedOpen = false;
+      } else if (state.inspectorOpen) {
+        state.inspectorOpen = false;
         renderApp();
       }
       return;
@@ -1598,12 +1588,11 @@ function setupEventListeners(): void {
 
     if ((ev.ctrlKey || ev.metaKey) && ev.key === ",") {
       ev.preventDefault();
-      state.advancedOpen = !state.advancedOpen;
+      state.inspectorOpen = !state.inspectorOpen;
       renderApp();
     }
   });
 
-  // Prevent browser default navigation on file drop
   window.addEventListener("dragover", (e) => {
     e.preventDefault();
     if (!isTauriRuntime() && !state.isDragging) {
@@ -1629,9 +1618,7 @@ function setDragOverlay(visible: boolean): void {
   if (state.isDragging === visible) return;
   state.isDragging = visible;
   const overlay = document.getElementById("drag-overlay");
-  if (overlay) {
-    overlay.classList.toggle("visible", visible);
-  }
+  if (overlay) overlay.classList.toggle("visible", visible);
 }
 
 async function setupTauriNativeHooks(): Promise<void> {
