@@ -1,0 +1,99 @@
+export type FileCategory =
+  | "image"
+  | "video"
+  | "audio"
+  | "document"
+  | "data"
+  | "archive"
+  | "font"
+  | "model3d"
+  | "unknown";
+
+export type ThemeMode = "dark" | "light";
+
+export type QueueStatus = "ready" | "queued" | "converting" | "done" | "error";
+
+export interface FileInfo {
+  path: string;
+  name: string;
+  stem: string;
+  extension: string;
+  detectedFormat: string;
+  category: FileCategory;
+  sizeBytes: number;
+  parentDir: string;
+  exists: boolean;
+  previewDataUrl: string | null;
+}
+
+export interface FormatOption {
+  id: string;
+  label: string;
+  category: FileCategory;
+  description: string;
+  engine: "rust" | "ffmpeg" | "pandoc" | "magick" | "soffice" | "7z";
+  popular?: boolean;
+  multiHopVia?: string;
+}
+
+export interface PresetDefinition {
+  id: string;
+  title: string;
+  subtitle: string;
+  badge: string;
+  category: FileCategory;
+  acceptCategories: FileCategory[];
+  targetFormat: string;
+  icon: string;
+  optionsPatch: Partial<AdvancedOptions>;
+}
+
+export interface AdvancedOptions {
+  // General / Output
+  outputMode: "same" | "custom";
+  customOutputDir: string;
+  overwritePolicy: "suffix" | "overwrite" | "skip";
+  filenameSuffix: string;
+  // Image
+  imageQuality: number;
+  imageResizeMode: "original" | "maxWidth" | "scale";
+  imageMaxWidth: number;
+  imageScalePercent: number;
+  stripMetadata: boolean;
+  jpgBackground: string;
+  // Video & Audio
+  videoPreset: "fast" | "balanced" | "quality";
+  videoResolution: "original" | "2160p" | "1080p" | "720p" | "480p";
+  videoTargetMb: number | null;
+  streamCopy: boolean;
+  audioBitrate: "128k" | "192k" | "256k" | "320k";
+  // Data & Docs
+  dataPrettyPrint: boolean;
+  csvDelimiter: "," | ";" | "\t";
+  pdfCompression: "none" | "balanced" | "strong";
+}
+
+export interface QueueItem {
+  id: string;
+  file: FileInfo;
+  targetFormat: string;
+  status: QueueStatus;
+  progress: number;
+  activePresetId: string | null;
+  errorMessage?: string;
+  outputPath?: string;
+}
+
+export interface EngineStatus {
+  id: string;
+  name: string;
+  available: boolean;
+  version: string | null;
+  role: string;
+}
+
+export interface SystemCapabilities {
+  os: string;
+  arch: string;
+  engines: EngineStatus[];
+}
