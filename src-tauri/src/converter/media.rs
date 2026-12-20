@@ -73,7 +73,7 @@ pub fn find_ffprobe() -> Option<String> {
     ])
 }
 
-fn probe_duration_secs(input_path: &Path) -> Option<f64> {
+pub fn probe_duration_secs(input_path: &Path) -> Option<f64> {
     let ffprobe = find_ffprobe()?;
     let mut cmd = Command::new(ffprobe);
     cmd.args([
@@ -100,6 +100,134 @@ fn probe_duration_secs(input_path: &Path) -> Option<f64> {
     } else {
         None
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrimRange {
+    pub start: f64,
+    pub duration: Option<f64>,
+}
+
+/// Validates and normalizes optional trim start/end times (in seconds).
+pub fn resolve_trim_range(
+    start: Option<f64>,
+    end: Option<f64>,
+    total_duration: Option<f64>,
+) -> Result<Option<TrimRange>, String> {
+    let clean_start = start.filter(|v| v.is_finite()).map(|v| v.max(0.0));
+    let clean_end = end.filter(|v| v.is_finite());
+
+    if let Some(e) = clean_end {
+        if e <= 0.0 {
+            return Err("Il tempo di fine trim deve essere maggiore di 0.".into());
+        }
+        let s = clean_start.unwrap_or(0.0);
+        if e <= s + 0.05 {
+            return Err("Il tempo di fine trim deve essere successivo al tempo di inizio.".into());
+        }
+        return Ok(Some(TrimRange {
+            start: s,
+            duration: Some(e - s),
+        }));
+    }
+
+    if let Some(s) = clean_start {
+        if s > 0.01 {
+            if let Some(tot) = total_duration {
+                if s >= tot - 0.05 {
+                    return Err("Il tempo di inizio trim supera la durata del file.".into());
+                }
+            }
+            return Ok(Some(TrimRange {
+                start: s,
+                duration: None,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Computes the expected output duration (seconds) after applying an optional trim range.
+pub fn effective_duration_secs(
+    trim: Option<&TrimRange>,
+    total_duration: Option<f64>,
+) -> Option<f64> {
+    match trim {
+        Some(tr) => {
+            if let Some(d) = tr.duration {
+                if let Some(tot) = total_duration {
+                    Some(d.min((tot - tr.start).max(0.1)))
+                } else {
+                    Some(d)
+                }
+            } else {
+                total_duration.map(|tot| (tot - tr.start).max(0.1))
+            }
+        }
+        None => total_duration,
+    }
+}
+
+fn extract_video_frame_jpeg(ffmpeg: &str, input_path: &Path, seek_secs: f64) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-y"]);
+    if seek_secs > 0.0 {
+        cmd.args(["-ss", &format!("{:.2}", seek_secs)]);
+    }
+    cmd.arg("-i")
+        .arg(input_path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=160:160:force_original_aspect_ratio=decrease",
+            "-q:v",
+            "5",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let bytes = out.stdout;
+    if bytes.len() > 100 && bytes.starts_with(&[0xFF, 0xD8]) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Fast JPEG thumbnail extraction for video files via FFmpeg (single keyframe seek).
+pub fn generate_video_thumbnail_bytes(
+    input_path: &Path,
+    duration_secs: Option<f64>,
+) -> Option<Vec<u8>> {
+    let ffmpeg = find_ffmpeg()?;
+    let seek = match duration_secs {
+        Some(d) if d > 2.0 => (d * 0.1).clamp(0.5, 10.0),
+        _ => 0.0,
+    };
+
+    if let Some(bytes) = extract_video_frame_jpeg(&ffmpeg, input_path, seek) {
+        return Some(bytes);
+    }
+    if seek > 0.0 {
+        return extract_video_frame_jpeg(&ffmpeg, input_path, 0.0);
+    }
+    None
 }
 
 fn parse_bitrate_kbps(br: &str) -> f64 {
@@ -137,11 +265,29 @@ where
 
     let duration_secs = probe_duration_secs(input_path);
     token.check()?;
-    let mut args: Vec<String> = vec![
-        "-y".into(),
-        "-i".into(),
-        input_path.to_string_lossy().to_string(),
-    ];
+
+    let trim = resolve_trim_range(
+        options.media_trim_start,
+        options.media_trim_end,
+        duration_secs,
+    )?;
+    let eff_duration_secs = effective_duration_secs(trim.as_ref(), duration_secs);
+
+    let mut args: Vec<String> = vec!["-y".into()];
+    if let Some(ref tr) = trim {
+        if tr.start > 0.0 {
+            args.push("-ss".into());
+            args.push(format!("{:.3}", tr.start));
+        }
+    }
+    args.push("-i".into());
+    args.push(input_path.to_string_lossy().to_string());
+    if let Some(ref tr) = trim {
+        if let Some(dur) = tr.duration {
+            args.push("-t".into());
+            args.push(format!("{:.3}", dur));
+        }
+    }
 
     if options.strip_metadata {
         args.push("-map_metadata".into());
@@ -245,7 +391,7 @@ where
                         "yuv420p".into(),
                     ]);
 
-                    if let (Some(target_mb), Some(dur)) = (options.video_target_mb, duration_secs) {
+                    if let (Some(target_mb), Some(dur)) = (options.video_target_mb, eff_duration_secs) {
                         if target_mb > 0.1 && dur > 0.2 {
                             let audio_kbps = parse_bitrate_kbps(audio_br).min(128.0);
                             let total_kbps = (target_mb * 8192.0 * 0.94) / dur;
@@ -350,7 +496,7 @@ where
                     break;
                 }
                 if let Some(val) = line.strip_prefix("out_time_us=") {
-                    if let (Ok(us), Some(dur)) = (val.trim().parse::<f64>(), duration_secs) {
+                    if let (Ok(us), Some(dur)) = (val.trim().parse::<f64>(), eff_duration_secs) {
                         if dur > 0.0 && us >= 0.0 {
                             let pct = ((us / 1_000_000.0 / dur) * 100.0)
                                 .round()

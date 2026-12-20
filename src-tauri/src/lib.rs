@@ -1,7 +1,7 @@
 mod converter;
 
 use converter::cancel::JobRegistry;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ pub struct FileInfo {
     pub parent_dir: String,
     pub exists: bool,
     pub preview_data_url: Option<String>,
+    pub duration_secs: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -162,7 +163,7 @@ fn categorize_format(fmt: &str) -> &'static str {
     }
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -234,8 +235,17 @@ fn inspect_single_file(path: &Path) -> FileInfo {
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
+    let duration_secs = if exists && (category == "video" || category == "audio") {
+        converter::media::probe_duration_secs(path)
+    } else {
+        None
+    };
+
     let preview_data_url = if exists && category == "image" {
         build_inline_preview(path, &detected_format, size_bytes)
+    } else if exists && category == "video" {
+        converter::media::generate_video_thumbnail_bytes(path, duration_secs)
+            .map(|jpg| format!("data:image/jpeg;base64,{}", encode_base64(&jpg)))
     } else {
         None
     };
@@ -255,6 +265,7 @@ fn inspect_single_file(path: &Path) -> FileInfo {
         parent_dir,
         exists,
         preview_data_url,
+        duration_secs,
     }
 }
 
@@ -566,6 +577,31 @@ async fn convert_file(
     .map_err(|e| format!("Errore thread di conversione: {}", e))?
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImagePreviewRequest {
+    input_path: String,
+    target_format: String,
+    options: converter::ConvertOptions,
+}
+
+#[tauri::command]
+async fn preview_image_comparison(
+    req: ImagePreviewRequest,
+) -> Result<converter::images::ImageComparisonPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = PathBuf::from(&req.input_path);
+        converter::images::generate_comparison_preview(
+            &path,
+            &req.target_format,
+            &req.options,
+            encode_base64,
+        )
+    })
+    .await
+    .map_err(|e| format!("Errore thread anteprima: {}", e))?
+}
+
 #[tauri::command]
 fn cancel_conversion(
     registry: tauri::State<'_, Arc<JobRegistry>>,
@@ -601,6 +637,7 @@ pub fn run() {
             open_file_path,
             reveal_in_folder,
             convert_file,
+            preview_image_comparison,
             cancel_conversion,
             cancel_all_conversions
         ])

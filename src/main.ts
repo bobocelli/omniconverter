@@ -12,6 +12,7 @@ import {
   QUICK_PRESETS,
   describePipeline,
   formatBytes,
+  formatTimecode,
   getDefaultTargetFormat,
   getFormatById,
   getTargetFormatsFor,
@@ -24,6 +25,7 @@ import type {
   FileCategory,
   FileInfo,
   FormatOption,
+  ImageComparisonPreview,
   PresetDefinition,
   QueueItem,
   SystemCapabilities,
@@ -86,6 +88,22 @@ interface PresetModalState {
   confirmDelete: boolean;
 }
 
+interface ImagePreviewModalState {
+  itemId: string;
+  targetFormat: string;
+  imageQuality: number;
+  imageResizeMode: "original" | "maxWidth" | "scale";
+  imageMaxWidth: number;
+  imageScalePercent: number;
+  jpgBackground: string;
+  pdfCompression: "none" | "balanced" | "strong";
+  splitPercent: number;
+  loading: boolean;
+  error: string | null;
+  data: ImageComparisonPreview | null;
+  requestSeq: number;
+}
+
 interface AppState {
   theme: ThemeMode;
   viewMode: QueueViewMode;
@@ -96,6 +114,7 @@ interface AppState {
   customPresets: PresetDefinition[];
   deletingPresetId: string | null;
   presetModal: PresetModalState | null;
+  imagePreviewModal: ImagePreviewModalState | null;
   advancedOpen: boolean;
   advancedTab: AdvancedTab;
   advancedScope: AdvancedScope;
@@ -281,6 +300,7 @@ const state: AppState = {
   customPresets: initialCustomPresets,
   deletingPresetId: null,
   presetModal: null,
+  imagePreviewModal: null,
   advancedOpen: initialPrefs.advancedOpen,
   advancedTab: "image",
   advancedScope: "global",
@@ -341,6 +361,8 @@ function countModifiedOptions(): number {
   if (o.videoTargetMb !== d.videoTargetMb) count++;
   if (o.streamCopy !== d.streamCopy) count++;
   if (o.audioBitrate !== d.audioBitrate) count++;
+  if (o.mediaTrimStart !== d.mediaTrimStart) count++;
+  if (o.mediaTrimEnd !== d.mediaTrimEnd) count++;
   if (o.dataPrettyPrint !== d.dataPrettyPrint) count++;
   if (o.csvDelimiter !== d.csvDelimiter) count++;
   if (o.pdfCompression !== d.pdfCompression) count++;
@@ -587,6 +609,7 @@ async function addFilePaths(
         parentDir: "",
         exists: true,
         previewDataUrl: null,
+        durationSecs: null,
       };
     });
   }
@@ -1458,6 +1481,8 @@ async function convertItems(targets: QueueItem[]): Promise<void> {
               videoTargetMb: eff.videoTargetMb,
               streamCopy: eff.streamCopy,
               audioBitrate: eff.audioBitrate,
+              mediaTrimStart: eff.mediaTrimStart,
+              mediaTrimEnd: eff.mediaTrimEnd,
               dataPrettyPrint: eff.dataPrettyPrint,
               csvDelimiter: eff.csvDelimiter,
               pdfCompression: eff.pdfCompression,
@@ -1889,6 +1914,175 @@ function renderUpdaterCard(): string {
   `;
 }
 
+const PREVIEWABLE_IMAGE_INPUTS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "bmp",
+  "tiff",
+  "tif",
+  "ico",
+  "gif",
+]);
+
+const PREVIEWABLE_IMAGE_TARGETS = new Set([
+  "jpg",
+  "webp",
+  "png",
+  "gif",
+  "bmp",
+  "tiff",
+  "ico",
+  "pdf",
+]);
+
+function canPreviewImage(item: QueueItem): boolean {
+  if (item.file.category !== "image" || !item.file.exists) return false;
+  const src = (item.file.detectedFormat || item.file.extension || "").toLowerCase();
+  const dst = (item.targetFormat || "").toLowerCase();
+  return PREVIEWABLE_IMAGE_INPUTS.has(src) && PREVIEWABLE_IMAGE_TARGETS.has(dst);
+}
+
+function parseTimecodeInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes(":")) {
+    const parts = trimmed.split(":").map((p) => Number(p.trim()));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) {
+      return Math.round((parts[0] * 60 + parts[1]) * 10) / 10;
+    }
+    if (parts.length === 3) {
+      return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 10) / 10;
+    }
+    return null;
+  }
+  const num = Number(trimmed.replace(",", "."));
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.round(num * 10) / 10;
+}
+
+function renderMediaTrimField(
+  o: AdvancedOptions,
+  focusItem: QueueItem | null,
+  itemScope: boolean,
+  ovCls: (...keys: (keyof AdvancedOptions)[]) => string,
+  ovResetBtn: (keys: (keyof AdvancedOptions)[], label: string) => string
+): string {
+  const totalDur =
+    focusItem &&
+    (focusItem.file.category === "video" || focusItem.file.category === "audio") &&
+    focusItem.file.durationSecs != null &&
+    focusItem.file.durationSecs > 0
+      ? focusItem.file.durationSecs
+      : null;
+
+  const startVal = o.mediaTrimStart;
+  const endVal = o.mediaTrimEnd;
+  const hasTrim = startVal != null || endVal != null;
+  const invalidRange =
+    startVal != null && endVal != null && endVal <= startVal + 0.05;
+
+  const effectiveStart = startVal ?? 0;
+  const effectiveEnd = endVal ?? totalDur;
+  const clipDur =
+    effectiveEnd != null && effectiveEnd > effectiveStart
+      ? effectiveEnd - effectiveStart
+      : null;
+
+  const clipBadge = invalidRange
+    ? `<span class="trim-clip-badge error" id="trim-clip-badge">Intervallo non valido</span>`
+    : hasTrim && clipDur != null
+    ? `<span class="trim-clip-badge active tabular" id="trim-clip-badge">Clip: ${formatTimecode(clipDur)}</span>`
+    : totalDur != null
+    ? `<span class="trim-clip-badge tabular" id="trim-clip-badge">Durata: ${formatTimecode(totalDur)}</span>`
+    : `<span class="trim-clip-badge" id="trim-clip-badge">Intero file</span>`;
+
+  let sliderHtml = "";
+  if (totalDur != null && totalDur > 0.5) {
+    const sSlider = Math.max(0, Math.min(totalDur, startVal ?? 0));
+    const eSlider = Math.max(sSlider, Math.min(totalDur, endVal ?? totalDur));
+    const leftPct = (sSlider / totalDur) * 100;
+    const widthPct = Math.max(0.5, ((eSlider - sSlider) / totalDur) * 100);
+    const step = totalDur > 60 ? "0.5" : "0.1";
+    sliderHtml = `
+      <div class="trim-slider-wrap" data-total-dur="${totalDur.toFixed(2)}">
+        <div class="trim-slider-track">
+          <div class="trim-slider-fill" id="trim-track-fill" style="left: ${leftPct.toFixed(2)}%; width: ${widthPct.toFixed(2)}%;"></div>
+        </div>
+        <input
+          type="range"
+          class="trim-range-input trim-range-start"
+          min="0"
+          max="${totalDur.toFixed(2)}"
+          step="${step}"
+          value="${sSlider.toFixed(2)}"
+          data-trim-range="mediaTrimStart"
+          aria-label="Inizio taglio (secondi)"
+        />
+        <input
+          type="range"
+          class="trim-range-input trim-range-end"
+          min="0"
+          max="${totalDur.toFixed(2)}"
+          step="${step}"
+          value="${eSlider.toFixed(2)}"
+          data-trim-range="mediaTrimEnd"
+          aria-label="Fine taglio (secondi)"
+        />
+      </div>
+    `;
+  }
+
+  return `
+    <div class="adv-field adv-field-trim ${ovCls("mediaTrimStart", "mediaTrimEnd")}">
+      <div class="adv-field-head">
+        <span class="adv-label" data-tip="Taglia una porzione del video o audio (formato mm:ss o secondi). Funziona anche con Copia diretta.">
+          ${ICONS.scissors} Taglio (Trim)
+        </span>
+        <div class="adv-field-head-right">
+          ${clipBadge}
+          ${
+            hasTrim
+              ? `<button type="button" class="adv-ov-reset" data-action="clear-trim" title="Rimuovi taglio">${ICONS.x}</button>`
+              : ""
+          }
+          ${itemScope ? ovResetBtn(["mediaTrimStart", "mediaTrimEnd"], "Taglio") : ""}
+        </div>
+      </div>
+      <div class="trim-inputs-row">
+        <label class="trim-input-group">
+          <span class="trim-input-prefix">Da</span>
+          <input
+            id="opt-trim-start"
+            class="input-box tabular"
+            type="text"
+            placeholder="00:00"
+            value="${startVal != null ? escapeHtml(formatTimecode(startVal)) : ""}"
+            data-trim-input="mediaTrimStart"
+            autocomplete="off"
+          />
+        </label>
+        <span class="trim-arrow">→</span>
+        <label class="trim-input-group">
+          <span class="trim-input-prefix">A</span>
+          <input
+            id="opt-trim-end"
+            class="input-box tabular"
+            type="text"
+            placeholder="${totalDur != null ? escapeHtml(formatTimecode(totalDur)) : "Fine"}"
+            value="${endVal != null ? escapeHtml(formatTimecode(endVal)) : ""}"
+            data-trim-input="mediaTrimEnd"
+            autocomplete="off"
+          />
+        </label>
+      </div>
+      ${sliderHtml}
+    </div>
+  `;
+}
+
 function renderAdvancedPanel(): string {
   if (!state.advancedOpen) return "";
   const focusItem = getSelectedOrFirstItem();
@@ -2110,6 +2304,7 @@ function renderAdvancedPanel(): string {
       `;
     }
   } else if (state.advancedTab === "media") {
+    const trimField = renderMediaTrimField(o, focusItem, itemScope, ovCls, ovResetBtn);
     if (isAudioLossy) {
       fieldsHtml = `
         <div class="adv-field ${ovCls("audioBitrate")}">
@@ -2136,10 +2331,7 @@ function renderAdvancedPanel(): string {
             ${ovResetBtn(["stripMetadata"], "Rimuovi metadati")}
           </div>
         </div>
-        <div class="adv-field adv-field-hint">
-          <span class="adv-label">Output solo audio (${targetFmt.toUpperCase()})</span>
-          <span class="adv-hint">320k = massima qualità · 192k = bilanciato · 128k = leggero.</span>
-        </div>
+        ${trimField}
       `;
     } else if (isAudioLossless) {
       fieldsHtml = `
@@ -2156,6 +2348,7 @@ function renderAdvancedPanel(): string {
             ${ovResetBtn(["stripMetadata"], "Rimuovi metadati")}
           </div>
         </div>
+        ${trimField}
       `;
     } else if (isGifTarget) {
       fieldsHtml = `
@@ -2171,10 +2364,7 @@ function renderAdvancedPanel(): string {
             <option value="480p" ${o.videoResolution === "480p" ? "selected" : ""}>480p (consigliata)</option>
           </select>
         </div>
-        <div class="adv-field adv-field-hint">
-          <span class="adv-label">Ottimizzazione GIF</span>
-          <span class="adv-hint">Genera una palette adattiva a 256 colori a 15 fps con FFmpeg.</span>
-        </div>
+        ${trimField}
       `;
     } else {
       const dim = o.streamCopy ? "is-dimmed" : "";
@@ -2244,6 +2434,7 @@ function renderAdvancedPanel(): string {
             ${ovResetBtn(["stripMetadata"], "Rimuovi metadati")}
           </div>
         </div>
+        ${trimField}
       `;
     }
   } else {
@@ -2385,14 +2576,30 @@ function renderFileThumb(item: QueueItem, large: boolean): string {
   const cat = item.file.category;
   const srcLabel = (item.file.detectedFormat || item.file.extension || "?").toUpperCase();
   const cls = large ? "permute-thumb" : "file-thumb-box";
+  const previewable = canPreviewImage(item);
+  const durTag =
+    (cat === "video" || cat === "audio") &&
+    item.file.durationSecs != null &&
+    item.file.durationSecs > 0
+      ? `<span class="thumb-duration-tag tabular">${formatTimecode(item.file.durationSecs)}</span>`
+      : "";
 
   return `
-    <div class="${cls} cat-${cat}">
+    <div
+      class="${cls} cat-${cat} ${previewable ? "is-previewable" : ""}"
+      ${
+        previewable
+          ? `data-action="open-image-preview" data-item-id="${item.id}" data-stop-prop="true" title="Confronta Prima / Dopo"`
+          : ""
+      }
+    >
       ${
         item.file.previewDataUrl
           ? `<img src="${item.file.previewDataUrl}" alt="" loading="lazy" />`
           : getCategoryIcon(cat)
       }
+      ${previewable ? `<span class="thumb-compare-hint" aria-hidden="true">${ICONS.compare}</span>` : ""}
+      ${durTag}
       <span class="thumb-ext-tag">${escapeHtml(srcLabel)}</span>
     </div>
   `;
@@ -2452,6 +2659,8 @@ function renderListItem(item: QueueItem): string {
                 <span>${
                   item.status === "done" && item.outputBytes !== undefined
                     ? `${formatBytes(item.file.sizeBytes)} → <span class="file-saved-pill">${formatSizeDelta(item.file.sizeBytes, item.outputBytes)}</span>`
+                    : item.file.durationSecs != null && item.file.durationSecs > 0
+                    ? `${formatBytes(item.file.sizeBytes)} · ${formatTimecode(item.file.durationSecs)}`
                     : formatBytes(item.file.sizeBytes)
                 }</span>
                 <span class="file-row-pipeline" data-item-pipeline="${item.id}" title="${escapeHtml(item.outputPath ?? pipelineSummary)}">${escapeHtml(pipelineSummary)}</span>
@@ -2486,6 +2695,11 @@ function renderListItem(item: QueueItem): string {
           ${
             item.status === "done" && item.outputPath
               ? `<button type="button" class="mini-icon-btn accent" data-action="open-file" data-path="${escapeHtml(item.outputPath)}" title="Apri file convertito">${ICONS.openFile}</button>`
+              : ""
+          }
+          ${
+            canPreviewImage(item)
+              ? `<button type="button" class="mini-icon-btn" data-action="open-image-preview" data-item-id="${item.id}" title="Anteprima Prima / Dopo">${ICONS.compare}</button>`
               : ""
           }
           <button type="button" class="mini-icon-btn" data-action="duplicate-item" data-item-id="${item.id}" title="Duplica per convertire in un altro formato" ${state.isConverting ? "disabled" : ""}>
@@ -2543,6 +2757,11 @@ function renderPermuteTile(item: QueueItem): string {
           <div class="permute-head">
             <span class="file-row-name" title="${escapeHtml(item.file.path)}">${escapeHtml(item.file.name)}</span>
             <div class="row-mini-actions" data-stop-prop="true">
+              ${
+                canPreviewImage(item)
+                  ? `<button type="button" class="mini-icon-btn" data-action="open-image-preview" data-item-id="${item.id}" title="Anteprima Prima / Dopo">${ICONS.compare}</button>`
+                  : ""
+              }
               <button type="button" class="mini-icon-btn ${ovCount > 0 ? "accent has-override" : ""}" data-action="focus-item-options" data-item-id="${item.id}" title="${ovCount > 0 ? `Opzioni personalizzate (${ovCount})` : "Personalizza opzioni per questo file"}">
                 ${ICONS.sliders}
               </button>
@@ -2555,7 +2774,11 @@ function renderPermuteTile(item: QueueItem): string {
             </div>
           </div>
           <div class="file-row-bottom tabular" style="margin-top: 3px;">
-            <span>${formatBytes(item.file.sizeBytes)} · ${escapeHtml(CATEGORY_META[item.file.category].shortLabel)}</span>
+            <span>${formatBytes(item.file.sizeBytes)}${
+              item.file.durationSecs != null && item.file.durationSecs > 0
+                ? ` · ${formatTimecode(item.file.durationSecs)}`
+                : ` · ${escapeHtml(CATEGORY_META[item.file.category].shortLabel)}`
+            }</span>
             ${
               ovCount > 0
                 ? `<button type="button" class="item-override-pill tabular" data-action="focus-item-options" data-item-id="${item.id}" data-stop-prop="true" title="Questo file ha ${ovCount} ${ovCount === 1 ? "opzione personalizzata" : "opzioni personalizzate"}">${ovCount} pers.</button>`
@@ -3839,6 +4062,17 @@ function setupEventListeners(): void {
         if (path) void openFileInOs(path);
         break;
       }
+      case "open-image-preview": {
+        const itemId = actionEl.dataset.itemId;
+        if (itemId) openImagePreviewModal(itemId);
+        break;
+      }
+      case "clear-trim": {
+        setActiveOptionValue("mediaTrimStart", null);
+        setActiveOptionValue("mediaTrimEnd", null);
+        renderApp();
+        break;
+      }
       case "stop-conversion":
         requestStopConversion();
         break;
@@ -4013,6 +4247,59 @@ function setupEventListeners(): void {
       return;
     }
 
+    const trimRangeKey = target.dataset.trimRange as
+      | "mediaTrimStart"
+      | "mediaTrimEnd"
+      | undefined;
+    if (trimRangeKey) {
+      const wrap = target.closest<HTMLElement>(".trim-slider-wrap");
+      const totalDur = Number(wrap?.dataset.totalDur ?? "0");
+      const raw = Number(target.value);
+      if (Number.isFinite(raw) && totalDur > 0) {
+        const rounded = Math.round(raw * 10) / 10;
+        const focusItem = getSelectedOrFirstItem();
+        const eff = isItemScopeActive() ? getEffectiveOptions(focusItem) : state.options;
+        const curStart = eff.mediaTrimStart ?? 0;
+        const curEnd = eff.mediaTrimEnd ?? totalDur;
+
+        let nextStart = curStart;
+        let nextEnd = curEnd;
+        if (trimRangeKey === "mediaTrimStart") {
+          nextStart = Math.min(rounded, Math.max(0, curEnd - 0.5));
+          target.value = nextStart.toFixed(2);
+          setActiveOptionValue("mediaTrimStart", nextStart <= 0.05 ? null : nextStart);
+          const inp = document.getElementById("opt-trim-start") as HTMLInputElement | null;
+          if (inp) inp.value = nextStart <= 0.05 ? "" : formatTimecode(nextStart);
+        } else {
+          nextEnd = Math.max(rounded, Math.min(totalDur, curStart + 0.5));
+          target.value = nextEnd.toFixed(2);
+          setActiveOptionValue("mediaTrimEnd", nextEnd >= totalDur - 0.15 ? null : nextEnd);
+          const inp = document.getElementById("opt-trim-end") as HTMLInputElement | null;
+          if (inp) inp.value = nextEnd >= totalDur - 0.15 ? "" : formatTimecode(nextEnd);
+        }
+
+        const fill = document.getElementById("trim-track-fill");
+        if (fill) {
+          const leftPct = (nextStart / totalDur) * 100;
+          const widthPct = Math.max(0.5, ((nextEnd - nextStart) / totalDur) * 100);
+          fill.style.left = `${leftPct.toFixed(2)}%`;
+          fill.style.width = `${widthPct.toFixed(2)}%`;
+        }
+        const badge = document.getElementById("trim-clip-badge");
+        if (badge) {
+          const clip = Math.max(0, nextEnd - nextStart);
+          const active = nextStart > 0.05 || nextEnd < totalDur - 0.15;
+          badge.textContent = active
+            ? `Clip: ${formatTimecode(clip)}`
+            : `Durata: ${formatTimecode(totalDur)}`;
+          badge.classList.toggle("active", active);
+          badge.classList.remove("error");
+        }
+        updateLivePipelinePreview();
+      }
+      return;
+    }
+
     const rangeKey = target.dataset.liveRange as keyof AdvancedOptions | undefined;
     if (rangeKey) {
       const num = Number(target.value);
@@ -4067,18 +4354,46 @@ function setupEventListeners(): void {
       return;
     }
 
+    const trimInputKey = target.dataset.trimInput as
+      | "mediaTrimStart"
+      | "mediaTrimEnd"
+      | undefined;
+    if (trimInputKey) {
+      let parsed = parseTimecodeInput(target.value);
+      const focusItem = getSelectedOrFirstItem();
+      const totalDur = focusItem?.file.durationSecs ?? null;
+      if (parsed !== null && totalDur != null && totalDur > 0) {
+        parsed = Math.min(parsed, Math.round(totalDur * 10) / 10);
+      }
+      if (trimInputKey === "mediaTrimStart" && parsed !== null && parsed <= 0.05) {
+        parsed = null;
+      }
+      if (
+        trimInputKey === "mediaTrimEnd" &&
+        parsed !== null &&
+        totalDur != null &&
+        parsed >= totalDur - 0.1
+      ) {
+        parsed = null;
+      }
+      setActiveOptionValue(trimInputKey, parsed);
+      renderApp();
+      return;
+    }
+
     if (
       target.dataset.liveRange ||
       target.dataset.liveNumber ||
       target.dataset.liveNullableNumber ||
-      target.dataset.liveOpt
+      target.dataset.liveOpt ||
+      target.dataset.trimRange
     ) {
       renderApp();
     }
   });
 
   window.addEventListener("keydown", (ev) => {
-    if (state.presetModal) {
+    if (state.presetModal || state.imagePreviewModal) {
       // Native <dialog> handles Esc, focus containment, and form submit
       return;
     }
@@ -4375,9 +4690,600 @@ function setupInstantTooltip(): void {
   window.addEventListener("blur", hide);
 }
 
+let previewDebounceTimer: number | null = null;
+
+function getImagePreviewModalElement(): HTMLDialogElement | null {
+  return document.getElementById("image-preview-modal") as HTMLDialogElement | null;
+}
+
+function closeImagePreviewModal(): void {
+  if (previewDebounceTimer !== null) {
+    window.clearTimeout(previewDebounceTimer);
+    previewDebounceTimer = null;
+  }
+  const dialog = getImagePreviewModalElement();
+  if (dialog && dialog.open) {
+    dialog.close();
+  }
+  state.imagePreviewModal = null;
+}
+
+function openImagePreviewModal(itemId: string): void {
+  const item = state.queue.find((q) => q.id === itemId);
+  if (!item || !canPreviewImage(item)) return;
+
+  if (!isTauriRuntime()) {
+    showToast("Anteprima Prima/Dopo disponibile nell'app desktop Tauri.");
+    return;
+  }
+
+  const eff = getEffectiveOptions(item);
+  state.imagePreviewModal = {
+    itemId: item.id,
+    targetFormat: item.targetFormat.toLowerCase(),
+    imageQuality: eff.imageQuality,
+    imageResizeMode: eff.imageResizeMode,
+    imageMaxWidth: eff.imageMaxWidth,
+    imageScalePercent: eff.imageScalePercent,
+    jpgBackground: eff.jpgBackground,
+    pdfCompression: eff.pdfCompression,
+    splitPercent: 50,
+    loading: true,
+    error: null,
+    data: null,
+    requestSeq: 0,
+  };
+
+  renderImagePreviewModalContent();
+  const dialog = getImagePreviewModalElement();
+  if (dialog && !dialog.open) {
+    dialog.showModal();
+  }
+  void fetchImageComparisonPreview();
+}
+
+function scheduleImageComparisonFetch(): void {
+  if (previewDebounceTimer !== null) {
+    window.clearTimeout(previewDebounceTimer);
+  }
+  previewDebounceTimer = window.setTimeout(() => {
+    previewDebounceTimer = null;
+    void fetchImageComparisonPreview();
+  }, 140);
+}
+
+async function fetchImageComparisonPreview(): Promise<void> {
+  const modal = state.imagePreviewModal;
+  if (!modal) return;
+  const item = state.queue.find((q) => q.id === modal.itemId);
+  if (!item) {
+    closeImagePreviewModal();
+    return;
+  }
+
+  const seq = ++modal.requestSeq;
+  modal.loading = true;
+  modal.error = null;
+  const loaderEl = getImagePreviewModalElement()?.querySelector<HTMLElement>(
+    "#preview-stage-loader"
+  );
+  if (loaderEl) loaderEl.classList.add("visible");
+
+  try {
+    const eff = getEffectiveOptions(item);
+    const data = await invoke<ImageComparisonPreview>("preview_image_comparison", {
+      req: {
+        inputPath: item.file.path,
+        targetFormat: modal.targetFormat,
+        options: {
+          outputMode: eff.outputMode,
+          customOutputDir: eff.customOutputDir,
+          overwritePolicy: eff.overwritePolicy,
+          filenameSuffix: eff.filenameSuffix,
+          imageQuality: modal.imageQuality,
+          imageResizeMode: modal.imageResizeMode,
+          imageMaxWidth: modal.imageMaxWidth,
+          imageScalePercent: modal.imageScalePercent,
+          stripMetadata: eff.stripMetadata,
+          jpgBackground: modal.jpgBackground,
+          videoPreset: eff.videoPreset,
+          videoResolution: eff.videoResolution,
+          videoTargetMb: eff.videoTargetMb,
+          streamCopy: eff.streamCopy,
+          audioBitrate: eff.audioBitrate,
+          mediaTrimStart: eff.mediaTrimStart,
+          mediaTrimEnd: eff.mediaTrimEnd,
+          dataPrettyPrint: eff.dataPrettyPrint,
+          csvDelimiter: eff.csvDelimiter,
+          pdfCompression: modal.pdfCompression,
+        },
+      },
+    });
+    if (!state.imagePreviewModal || state.imagePreviewModal.requestSeq !== seq) {
+      return;
+    }
+    state.imagePreviewModal.data = data;
+    state.imagePreviewModal.loading = false;
+    state.imagePreviewModal.error = null;
+    updateImagePreviewStageDom();
+  } catch (err) {
+    if (!state.imagePreviewModal || state.imagePreviewModal.requestSeq !== seq) {
+      return;
+    }
+    state.imagePreviewModal.loading = false;
+    state.imagePreviewModal.error = String(err);
+    updateImagePreviewStageDom();
+  }
+}
+
+function buildImagePreviewStageParts(
+  item: QueueItem,
+  modal: ImagePreviewModalState
+): { stageInnerHtml: string; footSummary: string; noteText: string | null } {
+  const srcLabel = (item.file.detectedFormat || item.file.extension || "IMG").toUpperCase();
+  const tgtLabel = modal.targetFormat.toUpperCase();
+  const data = modal.data;
+
+  let deltaBadgeHtml = "";
+  let footSummary = "Calcolo anteprima in corso…";
+  if (data) {
+    const diff = data.outBytes - data.origBytes;
+    const pct =
+      data.origBytes > 0 ? Math.round((diff / data.origBytes) * 100) : 0;
+    const isSmaller = diff <= 0;
+    const deltaText =
+      diff === 0 ? "0%" : isSmaller ? `${pct}%` : `+${pct}%`;
+    deltaBadgeHtml = `<span class="preview-delta-pill ${isSmaller ? "saved" : "larger"} tabular">${deltaText}</span>`;
+    footSummary = isSmaller
+      ? `Risparmio stimato: ${formatBytes(Math.abs(diff))} (${deltaText}) · ${data.outWidth}×${data.outHeight} px`
+      : `Dimensione stimata: ${formatBytes(data.outBytes)} (${deltaText}) · ${data.outWidth}×${data.outHeight} px`;
+  } else if (modal.error) {
+    footSummary = "Anteprima non disponibile";
+  }
+
+  const stageInnerHtml = modal.error
+    ? `<div class="preview-stage-empty error">${ICONS.alert}<span>${escapeHtml(modal.error)}</span></div>`
+    : data
+    ? `
+      <img class="preview-img preview-img-after" src="${data.afterDataUrl}" alt="Dopo (${escapeHtml(tgtLabel)})" draggable="false" />
+      <img class="preview-img preview-img-before" src="${data.beforeDataUrl}" alt="Prima (${escapeHtml(srcLabel)})" draggable="false" />
+      <div class="preview-corner-pill before tabular">
+        <span>PRIMA · ${escapeHtml(srcLabel)}</span>
+        <span class="preview-pill-meta">${data.origWidth}×${data.origHeight} · ${formatBytes(data.origBytes)}</span>
+      </div>
+      <div class="preview-corner-pill after tabular">
+        <span>DOPO · ${escapeHtml(tgtLabel)}</span>
+        <span class="preview-pill-meta">${data.outWidth}×${data.outHeight} · ${formatBytes(data.outBytes)}</span>
+        ${deltaBadgeHtml}
+      </div>
+      <div
+        class="preview-divider"
+        id="preview-compare-handle"
+        role="slider"
+        tabindex="0"
+        aria-label="Posizione confronto Prima e Dopo"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-valuenow="${Math.round(modal.splitPercent)}"
+      >
+        <span class="preview-divider-knob">${ICONS.compare}</span>
+      </div>
+    `
+    : `<div class="preview-stage-empty"><span>Generazione anteprima…</span></div>`;
+
+  return {
+    stageInnerHtml: `${stageInnerHtml}<div class="preview-stage-loader ${modal.loading ? "visible" : ""}" id="preview-stage-loader"><span>Aggiornamento…</span></div>`,
+    footSummary,
+    noteText: data?.previewNote ?? null,
+  };
+}
+
+function updateImagePreviewStageDom(): void {
+  const dialog = getImagePreviewModalElement();
+  const modal = state.imagePreviewModal;
+  if (!dialog || !modal) return;
+  const item = state.queue.find((q) => q.id === modal.itemId);
+  if (!item) return;
+
+  const stage = dialog.querySelector<HTMLElement>("#preview-compare-stage");
+  const foot = dialog.querySelector<HTMLElement>("#preview-foot-summary");
+  const note = dialog.querySelector<HTMLElement>("#preview-note-bar");
+  if (!stage || !foot) {
+    renderImagePreviewModalContent();
+    return;
+  }
+
+  const parts = buildImagePreviewStageParts(item, modal);
+  stage.style.setProperty("--split", `${modal.splitPercent}%`);
+  stage.innerHTML = parts.stageInnerHtml;
+  foot.textContent = parts.footSummary;
+  if (note) {
+    if (parts.noteText) {
+      note.textContent = parts.noteText;
+      note.hidden = false;
+    } else {
+      note.textContent = "";
+      note.hidden = true;
+    }
+  }
+}
+
+function updateImagePreviewSplitDom(pct: number): void {
+  const modal = state.imagePreviewModal;
+  const dialog = getImagePreviewModalElement();
+  if (!modal || !dialog) return;
+  const clamped = Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
+  modal.splitPercent = clamped;
+
+  const stage = dialog.querySelector<HTMLElement>("#preview-compare-stage");
+  if (stage) {
+    stage.style.setProperty("--split", `${clamped}%`);
+  }
+  const handle = dialog.querySelector<HTMLElement>("#preview-compare-handle");
+  if (handle) {
+    handle.setAttribute("aria-valuenow", String(Math.round(clamped)));
+  }
+}
+
+function applyImagePreviewToItem(): void {
+  const modal = state.imagePreviewModal;
+  if (!modal) return;
+  const item = state.queue.find((q) => q.id === modal.itemId);
+  if (!item) {
+    closeImagePreviewModal();
+    return;
+  }
+
+  item.targetFormat = modal.targetFormat;
+  const g = state.options;
+  if (!item.optionsOverride) item.optionsOverride = {};
+
+  const applyField = <K extends keyof AdvancedOptions>(
+    key: K,
+    val: AdvancedOptions[K]
+  ) => {
+    if (val === g[key]) {
+      delete item.optionsOverride![key];
+    } else {
+      item.optionsOverride![key] = val;
+    }
+  };
+
+  applyField("imageQuality", modal.imageQuality);
+  applyField("imageResizeMode", modal.imageResizeMode);
+  applyField("imageMaxWidth", modal.imageMaxWidth);
+  applyField("imageScalePercent", modal.imageScalePercent);
+  applyField("jpgBackground", modal.jpgBackground);
+  applyField("pdfCompression", modal.pdfCompression);
+
+  if (Object.keys(item.optionsOverride).length === 0) {
+    delete item.optionsOverride;
+  }
+
+  closeImagePreviewModal();
+  renderApp();
+  showToast(`Impostazioni applicate a ${item.file.name}`);
+}
+
+function renderImagePreviewModalContent(): void {
+  const dialog = getImagePreviewModalElement();
+  const modal = state.imagePreviewModal;
+  if (!dialog || !modal) return;
+
+  const item = state.queue.find((q) => q.id === modal.itemId);
+  if (!item) {
+    closeImagePreviewModal();
+    return;
+  }
+
+  const srcLabel = (item.file.detectedFormat || item.file.extension || "IMG").toUpperCase();
+  const tgtLabel = modal.targetFormat.toUpperCase();
+  const isJpgLike = modal.targetFormat === "jpg";
+  const isPdfTarget = modal.targetFormat === "pdf";
+
+  const availableTargets = getTargetFormatsFor("image", item.file.detectedFormat).filter(
+    (f) => PREVIEWABLE_IMAGE_TARGETS.has(f.id)
+  );
+  const stageParts = buildImagePreviewStageParts(item, modal);
+
+  dialog.innerHTML = `
+    <div class="preview-modal-shell">
+      <header class="preview-modal-head">
+        <div class="preview-modal-head-info">
+          <h1 class="preset-modal-title" id="image-preview-title">
+            Anteprima Prima / Dopo
+          </h1>
+          <p class="preset-modal-sub tabular">
+            ${escapeHtml(item.file.name)} · <strong>${escapeHtml(srcLabel)} → ${escapeHtml(tgtLabel)}</strong>
+          </p>
+        </div>
+        <button
+          type="button"
+          class="mini-icon-btn"
+          data-ip-action="close"
+          aria-label="Chiudi anteprima"
+          title="Chiudi (Esc)"
+        >
+          ${ICONS.x}
+        </button>
+      </header>
+
+      <div class="preview-modal-body">
+        <div
+          class="preview-compare-stage"
+          id="preview-compare-stage"
+          style="--split: ${modal.splitPercent}%"
+        >
+          ${stageParts.stageInnerHtml}
+        </div>
+
+        <div class="preview-note-bar" id="preview-note-bar" ${stageParts.noteText ? "" : "hidden"}>${
+          stageParts.noteText ? escapeHtml(stageParts.noteText) : ""
+        }</div>
+
+        <div class="preview-controls-bar">
+          <div class="adv-field">
+            <label class="adv-label" for="ip-target-format">Formato</label>
+            <select id="ip-target-format" class="select-box" data-ip-select="targetFormat">
+              ${availableTargets
+                .map(
+                  (f) =>
+                    `<option value="${escapeHtml(f.id)}" ${f.id === modal.targetFormat ? "selected" : ""}>${escapeHtml(f.label)}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+
+          ${
+            isJpgLike
+              ? `
+                <div class="adv-field">
+                  <div class="adv-field-head">
+                    <label class="adv-label" for="ip-quality">Qualità JPG</label>
+                    <span class="adv-val tabular" id="ip-val-quality">${modal.imageQuality}%</span>
+                  </div>
+                  <input id="ip-quality" class="range-input" type="range" min="10" max="100" step="1" value="${modal.imageQuality}" data-ip-range="imageQuality" />
+                </div>
+              `
+              : isPdfTarget
+              ? `
+                <div class="adv-field">
+                  <span class="adv-label">Compressione PDF</span>
+                  <div class="segmented">
+                    <button type="button" class="seg-btn ${modal.pdfCompression === "none" ? "active" : ""}" data-ip-set="pdfCompression" data-ip-val="none">No</button>
+                    <button type="button" class="seg-btn ${modal.pdfCompression === "balanced" ? "active" : ""}" data-ip-set="pdfCompression" data-ip-val="balanced">Media</button>
+                    <button type="button" class="seg-btn ${modal.pdfCompression === "strong" ? "active" : ""}" data-ip-set="pdfCompression" data-ip-val="strong">Forte</button>
+                  </div>
+                </div>
+              `
+              : `
+                <div class="adv-field adv-field-hint">
+                  <span class="adv-label">Codifica ${escapeHtml(tgtLabel)}</span>
+                  <span class="adv-hint">Qualità lossless (nessuna compressione lossy).</span>
+                </div>
+              `
+          }
+
+          <div class="adv-field">
+            <span class="adv-label">Ridimensiona</span>
+            <div class="segmented">
+              <button type="button" class="seg-btn ${modal.imageResizeMode === "original" ? "active" : ""}" data-ip-set="imageResizeMode" data-ip-val="original">Orig.</button>
+              <button type="button" class="seg-btn ${modal.imageResizeMode === "maxWidth" ? "active" : ""}" data-ip-set="imageResizeMode" data-ip-val="maxWidth">Max px</button>
+              <button type="button" class="seg-btn ${modal.imageResizeMode === "scale" ? "active" : ""}" data-ip-set="imageResizeMode" data-ip-val="scale">Scala %</button>
+            </div>
+          </div>
+
+          ${
+            modal.imageResizeMode === "maxWidth"
+              ? `
+                <div class="adv-field">
+                  <label class="adv-label" for="ip-maxw">Larghezza max</label>
+                  <input id="ip-maxw" class="input-box tabular" type="number" min="32" max="16000" step="10" value="${modal.imageMaxWidth}" data-ip-num="imageMaxWidth" />
+                </div>
+              `
+              : modal.imageResizeMode === "scale"
+              ? `
+                <div class="adv-field">
+                  <div class="adv-field-head">
+                    <label class="adv-label" for="ip-scale">Scala</label>
+                    <span class="adv-val tabular" id="ip-val-scale">${modal.imageScalePercent}%</span>
+                  </div>
+                  <input id="ip-scale" class="range-input" type="range" min="10" max="200" step="5" value="${modal.imageScalePercent}" data-ip-range="imageScalePercent" />
+                </div>
+              `
+              : ""
+          }
+        </div>
+      </div>
+
+      <footer class="preset-modal-foot">
+        <div class="pm-foot-left">
+          <span class="preview-foot-summary tabular" id="preview-foot-summary">${escapeHtml(stageParts.footSummary)}</span>
+        </div>
+        <div class="pm-foot-right">
+          <button type="button" class="btn-fluent-secondary" data-ip-action="close">
+            Chiudi
+          </button>
+          <button type="button" class="btn-fluent-primary" data-ip-action="apply">
+            ${ICONS.check}
+            <span>Applica al file</span>
+          </button>
+        </div>
+      </footer>
+    </div>
+  `;
+}
+
+function setupImagePreviewModalDialog(): void {
+  if (getImagePreviewModalElement()) return;
+
+  const dialog = document.createElement("dialog");
+  dialog.id = "image-preview-modal";
+  dialog.className = "preview-modal";
+  dialog.setAttribute("closedby", "any");
+  dialog.setAttribute("aria-labelledby", "image-preview-title");
+  document.body.appendChild(dialog);
+
+  dialog.addEventListener("close", () => {
+    dialog.returnValue = "";
+    if (previewDebounceTimer !== null) {
+      window.clearTimeout(previewDebounceTimer);
+      previewDebounceTimer = null;
+    }
+    state.imagePreviewModal = null;
+  });
+
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutside = (ev: PointerEvent): boolean => {
+      const r = dialog.getBoundingClientRect();
+      return (
+        ev.clientX < r.left ||
+        ev.clientX > r.right ||
+        ev.clientY < r.top ||
+        ev.clientY > r.bottom
+      );
+    };
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (ev) => {
+      pressedOutside = isOutside(ev);
+    });
+    dialog.addEventListener("pointerup", (ev) => {
+      if (pressedOutside && isOutside(ev)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    });
+  }
+
+  let draggingStage: HTMLElement | null = null;
+  const updateFromPointer = (ev: PointerEvent, stage: HTMLElement) => {
+    const rect = stage.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+    updateImagePreviewSplitDom(pct);
+  };
+
+  dialog.addEventListener("pointerdown", (ev) => {
+    const stage = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
+      "#preview-compare-stage"
+    );
+    if (!stage || !state.imagePreviewModal?.data) return;
+    draggingStage = stage;
+    try {
+      stage.setPointerCapture(ev.pointerId);
+    } catch {
+      // ignore
+    }
+    updateFromPointer(ev, stage);
+  });
+
+  dialog.addEventListener("pointermove", (ev) => {
+    if (!draggingStage) return;
+    updateFromPointer(ev, draggingStage);
+  });
+
+  const endDrag = () => {
+    draggingStage = null;
+  };
+  dialog.addEventListener("pointerup", endDrag);
+  dialog.addEventListener("pointercancel", endDrag);
+
+  dialog.addEventListener("keydown", (ev) => {
+    const handle = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
+      "#preview-compare-handle"
+    );
+    if (!handle || !state.imagePreviewModal) return;
+    const step = ev.shiftKey ? 10 : 2;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      updateImagePreviewSplitDom(state.imagePreviewModal.splitPercent - step);
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      updateImagePreviewSplitDom(state.imagePreviewModal.splitPercent + step);
+    } else if (ev.key === "Home") {
+      ev.preventDefault();
+      updateImagePreviewSplitDom(0);
+    } else if (ev.key === "End") {
+      ev.preventDefault();
+      updateImagePreviewSplitDom(100);
+    }
+  });
+
+  dialog.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target || !state.imagePreviewModal) return;
+
+    const actEl = target.closest<HTMLElement>("[data-ip-action]");
+    if (actEl) {
+      const act = actEl.dataset.ipAction;
+      if (act === "close") closeImagePreviewModal();
+      else if (act === "apply") applyImagePreviewToItem();
+      return;
+    }
+
+    const setEl = target.closest<HTMLElement>("[data-ip-set]");
+    if (setEl) {
+      const key = setEl.dataset.ipSet;
+      const val = setEl.dataset.ipVal;
+      if (key === "imageResizeMode" && (val === "original" || val === "maxWidth" || val === "scale")) {
+        state.imagePreviewModal.imageResizeMode = val;
+        renderImagePreviewModalContent();
+        void fetchImageComparisonPreview();
+      } else if (key === "pdfCompression" && (val === "none" || val === "balanced" || val === "strong")) {
+        state.imagePreviewModal.pdfCompression = val;
+        renderImagePreviewModalContent();
+        void fetchImageComparisonPreview();
+      }
+    }
+  });
+
+  dialog.addEventListener("input", (ev) => {
+    const target = ev.target as HTMLInputElement | null;
+    if (!target || !state.imagePreviewModal) return;
+
+    const rangeKey = target.dataset.ipRange;
+    if (rangeKey === "imageQuality") {
+      const num = Number(target.value);
+      state.imagePreviewModal.imageQuality = num;
+      const lbl = dialog.querySelector<HTMLElement>("#ip-val-quality");
+      if (lbl) lbl.textContent = `${num}%`;
+      scheduleImageComparisonFetch();
+      return;
+    }
+    if (rangeKey === "imageScalePercent") {
+      const num = Number(target.value);
+      state.imagePreviewModal.imageScalePercent = num;
+      const lbl = dialog.querySelector<HTMLElement>("#ip-val-scale");
+      if (lbl) lbl.textContent = `${num}%`;
+      scheduleImageComparisonFetch();
+      return;
+    }
+
+    const numKey = target.dataset.ipNum;
+    if (numKey === "imageMaxWidth") {
+      const num = Number(target.value);
+      if (Number.isFinite(num) && num >= 32) {
+        state.imagePreviewModal.imageMaxWidth = Math.round(num);
+        scheduleImageComparisonFetch();
+      }
+    }
+  });
+
+  dialog.addEventListener("change", (ev) => {
+    const target = ev.target as HTMLSelectElement | null;
+    if (!target || !state.imagePreviewModal) return;
+    if (target.dataset.ipSelect === "targetFormat") {
+      state.imagePreviewModal.targetFormat = target.value;
+      renderImagePreviewModalContent();
+      void fetchImageComparisonPreview();
+    }
+  });
+}
+
 window.addEventListener("DOMContentLoaded", () => {
   renderApp();
   setupPresetModalDialog();
+  setupImagePreviewModalDialog();
   setupEventListeners();
   setupInstantTooltip();
   void setupTauriNativeHooks();

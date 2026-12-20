@@ -97,6 +97,8 @@ export const DEFAULT_ADVANCED_OPTIONS: AdvancedOptions = {
   videoTargetMb: null,
   streamCopy: false,
   audioBitrate: "192k",
+  mediaTrimStart: null,
+  mediaTrimEnd: null,
   dataPrettyPrint: true,
   csvDelimiter: ",",
   pdfCompression: "balanced",
@@ -299,6 +301,19 @@ export function formatBytes(bytes: number): string {
   return `${val >= 100 || exp === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[exp]}`;
 }
 
+export function formatTimecode(secs: number): string {
+  if (!Number.isFinite(secs) || secs < 0) return "00:00";
+  const rounded = Math.round(secs * 10) / 10;
+  const whole = Math.floor(rounded);
+  const tenths = Math.round((rounded - whole) * 10);
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const base = h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  return tenths > 0 ? `${base}.${tenths}` : base;
+}
+
 export function describePipeline(
   sourceFormat: string,
   targetFormat: string,
@@ -359,6 +374,11 @@ export function describePipeline(
       if (options.videoTargetMb) {
         parts.push(`Target ≤ ${options.videoTargetMb} MB`);
       }
+    }
+    if (options.mediaTrimStart != null || options.mediaTrimEnd != null) {
+      const s = options.mediaTrimStart != null ? formatTimecode(options.mediaTrimStart) : "00:00";
+      const e = options.mediaTrimEnd != null ? formatTimecode(options.mediaTrimEnd) : "fine";
+      parts.push(`✂ ${s}–${e}`);
     }
     return `${route}  ·  ${parts.join(" · ")}`;
   }

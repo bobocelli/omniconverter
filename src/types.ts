@@ -24,6 +24,7 @@ export interface FileInfo {
   parentDir: string;
   exists: boolean;
   previewDataUrl: string | null;
+  durationSecs?: number | null;
 }
 
 export interface FormatOption {
@@ -70,6 +71,8 @@ export interface AdvancedOptions {
   videoTargetMb: number | null;
   streamCopy: boolean;
   audioBitrate: "128k" | "192k" | "256k" | "320k";
+  mediaTrimStart: number | null;
+  mediaTrimEnd: number | null;
   // Data & Docs
   dataPrettyPrint: boolean;
   csvDelimiter: "," | ";" | "\t";
@@ -83,6 +86,19 @@ export interface ConvertResult {
   elapsedMs: number;
   skipped: boolean;
   engineUsed: string;
+}
+
+export interface ImageComparisonPreview {
+  beforeDataUrl: string;
+  afterDataUrl: string;
+  origWidth: number;
+  origHeight: number;
+  outWidth: number;
+  outHeight: number;
+  origBytes: number;
+  outBytes: number;
+  targetFormat: string;
+  previewNote: string | null;
 }
 
 export interface QueueItem {

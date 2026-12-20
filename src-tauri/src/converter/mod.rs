@@ -51,6 +51,10 @@ pub struct ConvertOptions {
     pub stream_copy: bool,
     #[serde(default = "default_audio_bitrate")]
     pub audio_bitrate: String,
+    #[serde(default)]
+    pub media_trim_start: Option<f64>,
+    #[serde(default)]
+    pub media_trim_end: Option<f64>,
     pub data_pretty_print: bool,
     pub csv_delimiter: String,
     #[serde(default = "default_pdf_compression")]
@@ -336,6 +340,8 @@ mod tests {
             video_target_mb: None,
             stream_copy: false,
             audio_bitrate: "128k".into(),
+            media_trim_start: None,
+            media_trim_end: None,
             data_pretty_print: true,
             csv_delimiter: ";".into(),
             pdf_compression: "balanced".into(),
@@ -825,5 +831,75 @@ mod tests {
         reg.release_output_path(&p1);
         reg.release_output_path(&p2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_image_comparison_preview() {
+        let dir = std::env::temp_dir().join("omniconverter_test_preview");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut img = RgbaImage::new(320, 200);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = Rgba([(x % 255) as u8, (y % 255) as u8, 160, if x < 160 { 255 } else { 128 }]);
+        }
+        let png_path = dir.join("preview_sample.png");
+        img.save(&png_path).unwrap();
+
+        let mut opts = base_options(&dir);
+        opts.image_quality = 75;
+        opts.image_resize_mode = "maxWidth".into();
+        opts.image_max_width = 160;
+        opts.jpg_background = "#ffffff".into();
+
+        let res = images::generate_comparison_preview(&png_path, "jpg", &opts, crate::encode_base64)
+            .expect("Comparison preview JPG failed");
+        assert_eq!(res.orig_width, 320);
+        assert_eq!(res.orig_height, 200);
+        assert_eq!(res.out_width, 160);
+        assert_eq!(res.out_height, 100);
+        assert!(res.orig_bytes > 0);
+        assert!(res.out_bytes > 0);
+        assert!(res.before_data_url.starts_with("data:image/png;base64,"));
+        assert!(res.after_data_url.starts_with("data:image/jpeg;base64,"));
+
+        // WebP preview
+        opts.image_resize_mode = "original".into();
+        let webp_res = images::generate_comparison_preview(&png_path, "webp", &opts, crate::encode_base64)
+            .expect("Comparison preview WebP failed");
+        assert_eq!(webp_res.out_width, 320);
+        assert!(webp_res.after_data_url.starts_with("data:image/webp;base64,"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_media_trim_range_normalization() {
+        // No trim
+        assert!(media::resolve_trim_range(None, None, Some(60.0)).unwrap().is_none());
+        assert!(media::resolve_trim_range(Some(0.0), None, Some(60.0)).unwrap().is_none());
+
+        // Start + End
+        let tr = media::resolve_trim_range(Some(10.0), Some(30.0), Some(60.0))
+            .unwrap()
+            .expect("Expected trim range");
+        assert!((tr.start - 10.0).abs() < 1e-6);
+        assert!((tr.duration.unwrap() - 20.0).abs() < 1e-6);
+        assert!((media::effective_duration_secs(Some(&tr), Some(60.0)).unwrap() - 20.0).abs() < 1e-6);
+
+        // Start only
+        let tr2 = media::resolve_trim_range(Some(15.0), None, Some(60.0))
+            .unwrap()
+            .expect("Expected start-only trim");
+        assert!((tr2.start - 15.0).abs() < 1e-6);
+        assert!(tr2.duration.is_none());
+        assert!((media::effective_duration_secs(Some(&tr2), Some(60.0)).unwrap() - 45.0).abs() < 1e-6);
+
+        // Invalid: end <= start
+        assert!(media::resolve_trim_range(Some(30.0), Some(20.0), Some(60.0)).is_err());
+        assert!(media::resolve_trim_range(Some(10.0), Some(10.0), Some(60.0)).is_err());
+
+        // Invalid: start >= total duration
+        assert!(media::resolve_trim_range(Some(65.0), None, Some(60.0)).is_err());
     }
 }
