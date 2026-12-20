@@ -48,57 +48,16 @@ pub fn supports_pair(src: &str, dst: &str) -> bool {
     false
 }
 
-fn find_cli(candidates: &[&str], check_arg: &str) -> Option<String> {
-    for bin in candidates {
-        let mut cmd = Command::new(bin);
-        cmd.arg(check_arg);
-        #[cfg(target_os = "windows")]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                return Some(bin.to_string());
-            }
-        }
-    }
-    None
-}
-
 fn find_pandoc() -> Option<String> {
-    find_cli(
-        &[
-            "pandoc",
-            "/opt/homebrew/bin/pandoc",
-            "/usr/local/bin/pandoc",
-        ],
-        "--version",
-    )
+    crate::engines::resolve_binary("pandoc")
 }
 
 fn find_soffice() -> Option<String> {
-    find_cli(
-        &[
-            "soffice",
-            "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-            "/opt/homebrew/bin/soffice",
-            "/usr/local/bin/soffice",
-            "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
-            "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
-        ],
-        "--version",
-    )
+    crate::engines::resolve_binary("soffice")
 }
 
 fn find_magick() -> Option<String> {
-    find_cli(
-        &[
-            "magick",
-            "/opt/homebrew/bin/magick",
-            "/usr/local/bin/magick",
-        ],
-        "-version",
-    )
+    crate::engines::resolve_binary("magick")
 }
 
 fn parse_hex_rgb(hex: &str) -> [u8; 3] {

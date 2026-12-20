@@ -38,39 +38,12 @@ pub fn supports_pair(src: &str, dst: &str) -> bool {
     false
 }
 
-fn find_binary(candidates: &[&str]) -> Option<String> {
-    for bin in candidates {
-        let mut cmd = Command::new(bin);
-        cmd.arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(target_os = "windows")]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(status) = cmd.status() {
-            if status.success() {
-                return Some((*bin).to_string());
-            }
-        }
-    }
-    None
-}
-
 pub fn find_ffmpeg() -> Option<String> {
-    find_binary(&[
-        "ffmpeg",
-        "/opt/homebrew/bin/ffmpeg",
-        "/usr/local/bin/ffmpeg",
-    ])
+    crate::engines::resolve_binary("ffmpeg")
 }
 
 pub fn find_ffprobe() -> Option<String> {
-    find_binary(&[
-        "ffprobe",
-        "/opt/homebrew/bin/ffprobe",
-        "/usr/local/bin/ffprobe",
-    ])
+    crate::engines::resolve_ffprobe()
 }
 
 pub fn probe_duration_secs(input_path: &Path) -> Option<f64> {

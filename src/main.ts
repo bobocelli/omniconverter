@@ -21,6 +21,7 @@ import { ICONS, getCategoryIcon } from "./icons";
 import type {
   AdvancedOptions,
   ConvertResult,
+  EngineInstallProgress,
   EngineStatus,
   FileCategory,
   FileInfo,
@@ -157,6 +158,10 @@ interface AppState {
   options: AdvancedOptions;
   capabilities: SystemCapabilities | null;
   enginesOpen: boolean;
+  enginesModalFocusId: string | null;
+  enginesRefreshing: boolean;
+  engineInstalls: Record<string, EngineInstallProgress>;
+  confirmUninstallEngineId: string | null;
   picker: PickerContext;
   pickerQuery: string;
   pickerHighlightIndex: number;
@@ -452,6 +457,10 @@ const state: AppState = {
   options: initialPrefs.options,
   capabilities: null,
   enginesOpen: false,
+  enginesModalFocusId: null,
+  enginesRefreshing: false,
+  engineInstalls: {},
+  confirmUninstallEngineId: null,
   picker: null,
   pickerQuery: "",
   pickerHighlightIndex: 0,
@@ -2730,13 +2739,13 @@ function renderSidebar(): string {
         </button>
 
         <div class="engine-chips-row">
-          <button type="button" class="engine-chip" data-action="toggle-engines" title="Dettaglio motori locali">
+          <button type="button" class="engine-chip" data-action="toggle-engines" title="Gestisci motori di conversione locali">
             <span class="dot ${rustEngine?.available === false ? "off" : ""}"></span>
             <span>Core Rust</span>
           </button>
-          <button type="button" class="engine-chip" data-action="toggle-engines" title="Dettaglio motori locali">
-            <span class="dot ${ffmpegEngine?.available ? "" : "off"}"></span>
-            <span>FFmpeg</span>
+          <button type="button" class="engine-chip ${isAnyEngineInstalling() ? "installing" : ""}" data-action="toggle-engines" data-engine-id="ffmpeg" title="${isAnyEngineInstalling() ? "Installazione motore in corso — clicca per dettagli" : "Gestisci e installa motori locali (FFmpeg, Pandoc, …)"}">
+            <span class="dot ${isEngineInstalling("ffmpeg") ? "busy" : ffmpegEngine?.available ? "" : "off"}"></span>
+            <span>${isEngineInstalling("ffmpeg") ? "FFmpeg…" : "FFmpeg"}</span>
           </button>
         </div>
 
@@ -3550,7 +3559,7 @@ function renderListItem(item: QueueItem): string {
           }
           ${
             missingEng
-              ? `<button type="button" class="engine-warn-pill" data-action="toggle-engines" data-stop-prop="true" title="Motore ${escapeHtml(missingEng.name)} non rilevato — clicca per istruzioni">${ICONS.alert}<span>Richiede ${escapeHtml(missingEng.name)}</span></button>`
+              ? `<button type="button" class="engine-warn-pill" data-action="toggle-engines" data-engine-id="${missingEng.id}" data-stop-prop="true" title="Motore ${escapeHtml(missingEng.name)} non rilevato — clicca per installarlo">${ICONS.alert}<span>Richiede ${escapeHtml(missingEng.name)}</span></button>`
               : `<span class="file-status-text ${st.cls} tabular" data-progress-label="${item.id}">${escapeHtml(st.label)}</span>`
           }
         </div>
@@ -3698,7 +3707,7 @@ function renderPermuteTile(item: QueueItem): string {
             }
             ${
               missingEng
-                ? `<button type="button" class="engine-warn-pill" data-action="toggle-engines" data-stop-prop="true" title="Motore ${escapeHtml(missingEng.name)} non rilevato">${ICONS.alert}<span>${escapeHtml(missingEng.name)}</span></button>`
+                ? `<button type="button" class="engine-warn-pill" data-action="toggle-engines" data-engine-id="${missingEng.id}" data-stop-prop="true" title="Motore ${escapeHtml(missingEng.name)} non rilevato — clicca per installarlo">${ICONS.alert}<span>${escapeHtml(missingEng.name)}</span></button>`
                 : `<span class="file-status-text ${st.cls}" data-progress-label="${item.id}">${escapeHtml(st.label)}</span>`
             }
           </div>
@@ -4297,49 +4306,666 @@ function renderMainPane(): string {
   `;
 }
 
-function renderEnginesPopover(): string {
-  if (!state.enginesOpen) return "";
+function isEngineInstalling(engineId: string): boolean {
+  const p = state.engineInstalls[engineId];
+  if (!p) return false;
+  return (
+    p.stage === "preparing" ||
+    p.stage === "downloading" ||
+    p.stage === "extracting" ||
+    p.stage === "verifying" ||
+    p.stage === "installing"
+  );
+}
+
+function isAnyEngineInstalling(): boolean {
+  return Object.keys(state.engineInstalls).some((id) => isEngineInstalling(id));
+}
+
+function getEnginesModalElement(): HTMLDialogElement | null {
+  return document.getElementById("engines-modal") as HTMLDialogElement | null;
+}
+
+function openEnginesModal(focusEngineId?: string | null): void {
+  state.picker = null;
+  state.pickerQuery = "";
+  state.enginesOpen = true;
+  state.enginesModalFocusId = focusEngineId ?? null;
+  state.confirmUninstallEngineId = null;
+
+  const dialog = getEnginesModalElement();
+  if (!dialog) return;
+  renderEnginesModalContent();
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+  if (focusEngineId) {
+    window.requestAnimationFrame(() => {
+      const card = dialog.querySelector<HTMLElement>(
+        `[data-engine-card="${focusEngineId}"]`
+      );
+      card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
+}
+
+function closeEnginesModal(): void {
+  const dialog = getEnginesModalElement();
+  if (dialog && dialog.open) {
+    dialog.close();
+  }
+  state.enginesOpen = false;
+  state.enginesModalFocusId = null;
+  state.confirmUninstallEngineId = null;
+}
+
+async function refreshSystemCapabilities(silent = false): Promise<void> {
+  if (!isTauriRuntime()) return;
+  state.enginesRefreshing = true;
+  renderEnginesModalContent();
+  try {
+    state.capabilities = await invoke<SystemCapabilities>(
+      "get_system_capabilities"
+    );
+    if (!silent) {
+      const ready = state.capabilities.engines.filter((e) => e.available).length;
+      showToast(
+        `Motori aggiornati: ${ready}/${state.capabilities.engines.length} pronti`
+      );
+    }
+  } catch (err) {
+    if (!silent) {
+      showToast(`Rilevamento motori fallito: ${String(err)}`);
+    }
+  } finally {
+    state.enginesRefreshing = false;
+    renderApp();
+    renderEnginesModalContent();
+  }
+}
+
+async function startEngineInstall(
+  engineId: string,
+  mode: "portable" | "package_manager"
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    await copyInstallCommand(engineId);
+    return;
+  }
+  if (isEngineInstalling(engineId)) return;
+
+  state.confirmUninstallEngineId = null;
+  state.engineInstalls[engineId] = {
+    engineId,
+    stage: mode === "portable" ? "preparing" : "installing",
+    percent: mode === "portable" ? 0 : null,
+    message:
+      mode === "portable"
+        ? "Preparazione download portabile…"
+        : `Avvio installazione con ${state.capabilities?.packageManager ?? "package manager"}…`,
+  };
+  renderApp();
+  renderEnginesModalContent();
+
+  try {
+    const updated = await invoke<EngineStatus>("install_engine", {
+      engineId,
+      mode,
+    });
+    state.engineInstalls[engineId] = {
+      engineId,
+      stage: "done",
+      percent: 100,
+      message: `${updated.name} pronto${updated.version ? ` (${updated.version})` : ""}`,
+    };
+    await refreshSystemCapabilities(true);
+    showToast(`${updated.name} installato e pronto all'uso`);
+  } catch (err) {
+    const raw = String(err);
+    if (raw.includes("__CANCELLED__")) {
+      state.engineInstalls[engineId] = {
+        engineId,
+        stage: "cancelled",
+        percent: null,
+        message: "Installazione annullata.",
+      };
+      showToast("Installazione annullata");
+    } else {
+      state.engineInstalls[engineId] = {
+        engineId,
+        stage: "error",
+        percent: null,
+        message: raw,
+      };
+      showToast(`Errore installazione: ${raw}`);
+    }
+    renderApp();
+    renderEnginesModalContent();
+  }
+}
+
+async function cancelEngineInstall(engineId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("cancel_engine_install", { engineId });
+  } catch (err) {
+    showToast(`Impossibile annullare: ${String(err)}`);
+  }
+}
+
+async function pickCustomEnginePath(engineId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const eng = state.capabilities?.engines.find((e) => e.id === engineId);
+  try {
+    const selected = await openDialog({
+      multiple: false,
+      directory: false,
+      title: `Seleziona eseguibile ${eng?.name ?? engineId}`,
+    });
+    if (!selected || typeof selected !== "string") return;
+    const updated = await invoke<EngineStatus>("set_custom_engine_path", {
+      engineId,
+      path: selected,
+    });
+    delete state.engineInstalls[engineId];
+    await refreshSystemCapabilities(true);
+    showToast(`${updated.name} collegato: ${updated.version ?? "Pronto"}`);
+  } catch (err) {
+    showToast(`Eseguibile non valido: ${String(err)}`);
+  }
+}
+
+async function clearCustomEnginePath(engineId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<EngineStatus>("set_custom_engine_path", {
+      engineId,
+      path: null,
+    });
+    await refreshSystemCapabilities(true);
+    showToast("Ripristinato rilevamento automatico");
+  } catch (err) {
+    showToast(`Errore ripristino percorso: ${String(err)}`);
+  }
+}
+
+async function uninstallManagedEngine(engineId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<EngineStatus>("uninstall_managed_engine", { engineId });
+    state.confirmUninstallEngineId = null;
+    delete state.engineInstalls[engineId];
+    await refreshSystemCapabilities(true);
+    showToast("Motore portabile rimosso");
+  } catch (err) {
+    showToast(`Impossibile rimuovere motore: ${String(err)}`);
+  }
+}
+
+async function openEngineOfficialUrl(url: string): Promise<void> {
+  if (!url) return;
+  if (isTauriRuntime()) {
+    try {
+      await invoke("open_external_url", { url });
+      return;
+    } catch {
+      // Fallback below
+    }
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+function handleEngineInstallProgress(payload: EngineInstallProgress): void {
+  const prev = state.engineInstalls[payload.engineId];
+  const wasInstalling = prev ? isEngineInstalling(payload.engineId) : false;
+  state.engineInstalls[payload.engineId] = payload;
+  const nowInstalling = isEngineInstalling(payload.engineId);
+
+  const dialog = getEnginesModalElement();
+  if (!dialog || !dialog.open) {
+    if (wasInstalling !== nowInstalling) {
+      renderApp();
+    }
+    return;
+  }
+
+  // Fast DOM update while staying in an active install stage
+  if (wasInstalling && nowInstalling) {
+    const bar = dialog.querySelector<HTMLElement>(
+      `[data-engine-prog-bar="${payload.engineId}"]`
+    );
+    const msg = dialog.querySelector<HTMLElement>(
+      `[data-engine-prog-msg="${payload.engineId}"]`
+    );
+    const pct = dialog.querySelector<HTMLElement>(
+      `[data-engine-prog-pct="${payload.engineId}"]`
+    );
+    if (bar) {
+      if (payload.percent != null) {
+        bar.classList.remove("indeterminate");
+        bar.style.width = `${Math.max(2, Math.min(100, payload.percent))}%`;
+      } else {
+        bar.classList.add("indeterminate");
+        bar.style.width = "";
+      }
+    }
+    if (msg) msg.textContent = payload.message;
+    if (pct) {
+      pct.textContent =
+        payload.percent != null ? `${Math.round(payload.percent)}%` : "";
+    }
+    return;
+  }
+
+  renderEnginesModalContent();
+  if (wasInstalling !== nowInstalling) {
+    renderApp();
+  }
+}
+
+function formatEngineSourceLabel(source?: string | null): string | null {
+  switch (source) {
+    case "native":
+      return "Integrato";
+    case "managed":
+      return "Portabile";
+    case "custom":
+      return "Personalizzato";
+    case "system":
+      return "Sistema";
+    default:
+      return null;
+  }
+}
+
+function renderEnginesModalContent(): void {
+  const dialog = getEnginesModalElement();
+  if (!dialog) return;
   const caps = state.capabilities;
   const engines = caps?.engines ?? [];
+  const readyCount = engines.filter((e) => e.available).length;
+  const pm = caps?.packageManager ?? null;
+  const pmLabel = pm === "winget" ? "winget" : pm === "brew" ? "Homebrew" : null;
 
-  return `
-    <div class="popover-backdrop" data-action="close-popovers"></div>
-    <div class="engines-popover" role="dialog" aria-label="Motori di conversione locali">
-      <div class="engines-head">
-        <span>Motori locali rilevati</span>
-        <span class="engines-os">${caps ? `${caps.os}/${caps.arch}` : "—"}</span>
-      </div>
-      ${engines
-        .map((eng) => {
-          const installCmd = !eng.available ? getEngineInstallCommand(eng.id) : null;
-          return `
-        <div class="engine-row">
-          <div style="min-width: 0;">
-            <div class="engine-name">${escapeHtml(eng.name)}</div>
-            <div class="engine-sub">${escapeHtml(eng.version ?? eng.role)}</div>
-          </div>
-          ${
-            eng.available
-              ? `<span class="engine-status ok">
-                  <span class="dot"></span>
-                  <span>Pronto</span>
-                </span>`
-              : installCmd
-              ? `<button type="button" class="engine-install-btn" data-action="copy-engine-cmd" data-engine-id="${eng.id}" title="Copia comando: ${escapeHtml(installCmd)}">
-                  ${ICONS.copy}
-                  <span>Installa</span>
-                </button>`
-              : `<span class="engine-status">
-                  <span class="dot off"></span>
-                  <span>Opzionale</span>
-                </span>`
-          }
+  dialog.innerHTML = `
+    <div class="preset-modal-shell engines-modal-shell">
+      <header class="preset-modal-head">
+        <div>
+          <h2 class="preset-modal-title" id="engines-modal-title">Motori di conversione</h2>
+          <p class="preset-modal-sub tabular">
+            ${
+              caps
+                ? `${readyCount}/${engines.length} pronti · ${escapeHtml(caps.os)}/${escapeHtml(caps.arch)}${pmLabel ? ` · ${pmLabel} rilevato` : ""}`
+                : "Rilevamento motori locali…"
+            }
+          </p>
         </div>
-      `;
-        })
-        .join("")}
+        <div class="engines-head-actions">
+          <button
+            type="button"
+            class="btn-ghost engines-refresh-btn ${state.enginesRefreshing ? "spinning" : ""}"
+            data-eng-action="refresh"
+            ${state.enginesRefreshing ? "disabled" : ""}
+            title="Rileva nuovamente tutti i motori"
+          >
+            ${ICONS.refresh}
+            <span>Rileva</span>
+          </button>
+          <button type="button" class="icon-btn" data-eng-action="close" aria-label="Chiudi">
+            ${ICONS.x}
+          </button>
+        </div>
+      </header>
+
+      <div class="preset-modal-body engines-modal-body">
+        ${
+          engines.length === 0
+            ? `<div class="engines-empty-note">Avvia l'app desktop per rilevare e installare i motori locali.</div>`
+            : engines
+                .map((eng) => {
+                  const prog = state.engineInstalls[eng.id];
+                  const installing = isEngineInstalling(eng.id);
+                  const focused = state.enginesModalFocusId === eng.id;
+                  const srcLabel = formatEngineSourceLabel(eng.source);
+                  const installCmd = getEngineInstallCommand(eng.id);
+                  const confirmingUninstall =
+                    state.confirmUninstallEngineId === eng.id;
+
+                  return `
+                    <section
+                      class="engine-card ${eng.available ? "is-ready" : "is-missing"} ${focused ? "is-focused" : ""} ${installing ? "is-installing" : ""}"
+                      data-engine-card="${eng.id}"
+                    >
+                      <div class="engine-card-top">
+                        <div class="engine-card-info">
+                          <div class="engine-card-title-row">
+                            <span class="engine-card-name">${escapeHtml(eng.name)}</span>
+                            ${
+                              srcLabel
+                                ? `<span class="engine-source-pill source-${eng.source ?? "system"}">${escapeHtml(srcLabel)}</span>`
+                                : ""
+                            }
+                            ${
+                              focused && !eng.available
+                                ? `<span class="engine-needed-pill">Richiesto dalla coda</span>`
+                                : ""
+                            }
+                          </div>
+                          <div class="engine-card-role">${escapeHtml(eng.role)}</div>
+                          ${
+                            eng.version
+                              ? `<div class="engine-card-meta tabular" title="${escapeHtml(eng.resolvedPath ?? eng.version)}">
+                                  <span>${escapeHtml(eng.version)}</span>
+                                  ${
+                                    eng.resolvedPath && eng.resolvedPath !== eng.id
+                                      ? `<span class="engine-card-path">${escapeHtml(eng.resolvedPath)}</span>`
+                                      : ""
+                                  }
+                                </div>`
+                              : ""
+                          }
+                        </div>
+
+                        <div class="engine-card-badge">
+                          ${
+                            installing
+                              ? `<span class="engine-status busy">
+                                  <span class="dot busy"></span>
+                                  <span>In corso</span>
+                                </span>`
+                              : eng.available
+                              ? `<span class="engine-status ok">
+                                  <span class="dot"></span>
+                                  <span>Pronto</span>
+                                </span>`
+                              : `<span class="engine-status missing">
+                                  <span class="dot off"></span>
+                                  <span>Mancante</span>
+                                </span>`
+                          }
+                        </div>
+                      </div>
+
+                      ${
+                        installing && prog
+                          ? `
+                            <div class="engine-progress-box">
+                              <div class="engine-progress-track">
+                                <div
+                                  class="engine-progress-fill ${prog.percent == null ? "indeterminate" : ""}"
+                                  data-engine-prog-bar="${eng.id}"
+                                  style="${prog.percent != null ? `width: ${Math.max(2, Math.min(100, prog.percent))}%` : ""}"
+                                ></div>
+                              </div>
+                              <div class="engine-progress-meta">
+                                <span class="engine-progress-msg" data-engine-prog-msg="${eng.id}">${escapeHtml(prog.message)}</span>
+                                <span class="engine-progress-pct tabular" data-engine-prog-pct="${eng.id}">${prog.percent != null ? `${Math.round(prog.percent)}%` : ""}</span>
+                              </div>
+                            </div>
+                          `
+                          : prog && prog.stage === "error"
+                          ? `<div class="engine-feedback-err">${ICONS.alert}<span>${escapeHtml(prog.message)}</span></div>`
+                          : ""
+                      }
+
+                      ${
+                        eng.id !== "rust"
+                          ? `
+                            <div class="engine-card-actions">
+                              ${
+                                installing
+                                  ? `
+                                    <button
+                                      type="button"
+                                      class="btn-ghost engine-act-danger"
+                                      data-eng-action="cancel-install"
+                                      data-engine-id="${eng.id}"
+                                    >
+                                      ${ICONS.stop}
+                                      <span>Annulla</span>
+                                    </button>
+                                  `
+                                  : !eng.available
+                                  ? `
+                                    ${
+                                      eng.supportsPortable
+                                        ? `<button
+                                            type="button"
+                                            class="btn-primary engine-act-primary"
+                                            data-eng-action="install-portable"
+                                            data-engine-id="${eng.id}"
+                                            title="Scarica i binari portabili nella cartella di OmniConverter senza privilegi admin"
+                                          >
+                                            ${ICONS.download}
+                                            <span>Scarica (portabile)</span>
+                                          </button>`
+                                        : ""
+                                    }
+                                    ${
+                                      pmLabel
+                                        ? `<button
+                                            type="button"
+                                            class="${eng.supportsPortable ? "btn-ghost" : "btn-primary engine-act-primary"}"
+                                            data-eng-action="install-pm"
+                                            data-engine-id="${eng.id}"
+                                            title="Installa sul sistema tramite ${pmLabel}"
+                                          >
+                                            ${ICONS.download}
+                                            <span>Installa con ${pmLabel}</span>
+                                          </button>`
+                                        : ""
+                                    }
+                                    <button
+                                      type="button"
+                                      class="btn-ghost"
+                                      data-eng-action="pick-path"
+                                      data-engine-id="${eng.id}"
+                                      title="Seleziona manualmente il file eseguibile già presente sul PC"
+                                    >
+                                      ${ICONS.folder}
+                                      <span>Scegli eseguibile…</span>
+                                    </button>
+                                    ${
+                                      installCmd
+                                        ? `<button
+                                            type="button"
+                                            class="btn-ghost"
+                                            data-eng-action="copy-cmd"
+                                            data-engine-id="${eng.id}"
+                                            title="Copia comando: ${escapeHtml(installCmd)}"
+                                          >
+                                            ${ICONS.copy}
+                                            <span>Copia comando</span>
+                                          </button>`
+                                        : ""
+                                    }
+                                    ${
+                                      eng.officialUrl
+                                        ? `<button
+                                            type="button"
+                                            class="btn-ghost"
+                                            data-eng-action="open-url"
+                                            data-url="${escapeHtml(eng.officialUrl)}"
+                                            title="Apri pagina ufficiale di download"
+                                          >
+                                            ${ICONS.external}
+                                            <span>Sito</span>
+                                          </button>`
+                                        : ""
+                                    }
+                                  `
+                                  : `
+                                    ${
+                                      eng.source === "custom"
+                                        ? `<button
+                                            type="button"
+                                            class="btn-ghost"
+                                            data-eng-action="clear-path"
+                                            data-engine-id="${eng.id}"
+                                            title="Torna al rilevamento automatico"
+                                          >
+                                            ${ICONS.refresh}
+                                            <span>Ripristina auto</span>
+                                          </button>`
+                                        : ""
+                                    }
+                                    <button
+                                      type="button"
+                                      class="btn-ghost"
+                                      data-eng-action="pick-path"
+                                      data-engine-id="${eng.id}"
+                                      title="Usa un eseguibile diverso"
+                                    >
+                                      ${ICONS.folder}
+                                      <span>Cambia percorso…</span>
+                                    </button>
+                                    ${
+                                      eng.managedInstalled
+                                        ? confirmingUninstall
+                                          ? `
+                                            <span class="engine-confirm-inline">
+                                              <span>Rimuovere?</span>
+                                              <button
+                                                type="button"
+                                                class="btn-ghost engine-act-danger"
+                                                data-eng-action="confirm-uninstall"
+                                                data-engine-id="${eng.id}"
+                                              >Conferma</button>
+                                              <button
+                                                type="button"
+                                                class="btn-ghost"
+                                                data-eng-action="cancel-uninstall"
+                                              >Annulla</button>
+                                            </span>
+                                          `
+                                          : `<button
+                                              type="button"
+                                              class="btn-ghost engine-act-danger"
+                                              data-eng-action="ask-uninstall"
+                                              data-engine-id="${eng.id}"
+                                              title="Rimuove i file scaricati nella cartella dati di OmniConverter"
+                                            >
+                                              ${ICONS.trash}
+                                              <span>Rimuovi</span>
+                                            </button>`
+                                        : ""
+                                    }
+                                  `
+                              }
+                            </div>
+                          `
+                          : ""
+                      }
+                    </section>
+                  `;
+                })
+                .join("")
+        }
+      </div>
+
+      <footer class="preset-modal-foot engines-modal-foot">
+        <span class="engines-foot-note">
+          I motori portabili sono salvati localmente in OmniConverter senza privilegi di amministratore.
+        </span>
+        <button type="button" class="btn-ghost" data-eng-action="close">Chiudi</button>
+      </footer>
     </div>
   `;
+}
+
+function setupEnginesModalDialog(): void {
+  if (getEnginesModalElement()) return;
+
+  const dialog = document.createElement("dialog");
+  dialog.id = "engines-modal";
+  dialog.className = "preset-modal engines-modal";
+  dialog.setAttribute("closedby", "any");
+  dialog.setAttribute("aria-labelledby", "engines-modal-title");
+  document.body.appendChild(dialog);
+
+  dialog.addEventListener("close", () => {
+    dialog.returnValue = "";
+    state.enginesOpen = false;
+    state.enginesModalFocusId = null;
+    state.confirmUninstallEngineId = null;
+  });
+
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutside = (ev: PointerEvent): boolean => {
+      const r = dialog.getBoundingClientRect();
+      return (
+        ev.clientX < r.left ||
+        ev.clientX > r.right ||
+        ev.clientY < r.top ||
+        ev.clientY > r.bottom
+      );
+    };
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (ev) => {
+      pressedOutside = isOutside(ev);
+    });
+    dialog.addEventListener("pointerup", (ev) => {
+      if (pressedOutside && isOutside(ev)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    });
+  }
+
+  dialog.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target) return;
+    const actionEl = target.closest<HTMLElement>("[data-eng-action]");
+    if (!actionEl) return;
+
+    const act = actionEl.dataset.engAction;
+    const engId = actionEl.dataset.engineId;
+
+    switch (act) {
+      case "close":
+        closeEnginesModal();
+        break;
+      case "refresh":
+        void refreshSystemCapabilities(false);
+        break;
+      case "install-portable":
+        if (engId) void startEngineInstall(engId, "portable");
+        break;
+      case "install-pm":
+        if (engId) void startEngineInstall(engId, "package_manager");
+        break;
+      case "cancel-install":
+        if (engId) void cancelEngineInstall(engId);
+        break;
+      case "pick-path":
+        if (engId) void pickCustomEnginePath(engId);
+        break;
+      case "clear-path":
+        if (engId) void clearCustomEnginePath(engId);
+        break;
+      case "copy-cmd":
+        if (engId) void copyInstallCommand(engId);
+        break;
+      case "open-url": {
+        const url = actionEl.dataset.url;
+        if (url) void openEngineOfficialUrl(url);
+        break;
+      }
+      case "ask-uninstall":
+        if (engId) {
+          state.confirmUninstallEngineId = engId;
+          renderEnginesModalContent();
+        }
+        break;
+      case "cancel-uninstall":
+        state.confirmUninstallEngineId = null;
+        renderEnginesModalContent();
+        break;
+      case "confirm-uninstall":
+        if (engId) void uninstallManagedEngine(engId);
+        break;
+    }
+  });
 }
 
 function renderFormatPickerPopover(): string {
@@ -5096,7 +5722,6 @@ function renderApp(): void {
       </div>
     </div>
 
-    ${renderEnginesPopover()}
     ${renderFormatPickerPopover()}
     <div class="toast-stack" id="toast-stack"></div>
   `;
@@ -5168,11 +5793,11 @@ function setupEventListeners(): void {
       case "toggle-theme":
         toggleTheme();
         break;
-      case "toggle-engines":
-        state.enginesOpen = !state.enginesOpen;
-        state.picker = null;
-        renderApp();
+      case "toggle-engines": {
+        const focusId = actionEl.dataset.engineId ?? null;
+        openEnginesModal(focusId);
         break;
+      }
       case "close-popovers":
         state.enginesOpen = false;
         state.picker = null;
@@ -5997,6 +6622,17 @@ async function setupTauriNativeHooks(): Promise<void> {
     );
   } catch (err) {
     console.warn("Watch folder listener unavailable:", err);
+  }
+
+  try {
+    await listen<EngineInstallProgress>(
+      "engine-install-progress",
+      (event) => {
+        handleEngineInstallProgress(event.payload);
+      }
+    );
+  } catch (err) {
+    console.warn("Engine install progress listener unavailable:", err);
   }
 
   void syncWatchFoldersToBackend();
@@ -7173,6 +7809,7 @@ window.addEventListener("DOMContentLoaded", () => {
   setupPresetModalDialog();
   setupWatchModalDialog();
   setupImagePreviewModalDialog();
+  setupEnginesModalDialog();
   setupEventListeners();
   setupInstantTooltip();
   if (!isTauriRuntime()) {

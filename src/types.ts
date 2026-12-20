@@ -134,12 +134,34 @@ export interface WatchFolderRule {
   processedCount: number;
 }
 
+export type EngineSource = "native" | "managed" | "custom" | "system";
+
 export interface EngineStatus {
   id: string;
   name: string;
   available: boolean;
   version: string | null;
   role: string;
+  source?: EngineSource | null;
+  resolvedPath?: string | null;
+  supportsPortable?: boolean;
+  managedInstalled?: boolean;
+  officialUrl?: string | null;
+}
+
+export interface EngineInstallProgress {
+  engineId: string;
+  stage:
+    | "preparing"
+    | "downloading"
+    | "extracting"
+    | "verifying"
+    | "installing"
+    | "done"
+    | "cancelled"
+    | "error";
+  percent: number | null;
+  message: string;
 }
 
 export interface SystemCapabilities {
@@ -147,6 +169,7 @@ export interface SystemCapabilities {
   arch: string;
   cpuCount?: number;
   defaultClipboardOutputDir?: string | null;
+  packageManager?: "winget" | "brew" | null;
   engines: EngineStatus[];
 }
 

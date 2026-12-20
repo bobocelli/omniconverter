@@ -1,8 +1,10 @@
 mod converter;
+mod engines;
 mod history;
 mod watcher;
 
 use converter::cancel::JobRegistry;
+use engines::{EngineInstallProgress, EngineManager, EngineStatus};
 use history::{HistoryEntry, HistoryEntryView, HistoryStore};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -15,12 +17,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use watcher::{WatchManager, WatchRuleConfig};
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MAX_EXPANDED_FILES: usize = 200;
 const MAX_INLINE_PREVIEW_BYTES: u64 = 512 * 1024;
@@ -46,21 +42,12 @@ pub struct FileInfo {
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct EngineStatus {
-    pub id: String,
-    pub name: String,
-    pub available: bool,
-    pub version: Option<String>,
-    pub role: String,
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
 pub struct SystemCapabilities {
     pub os: String,
     pub arch: String,
     pub cpu_count: usize,
     pub default_clipboard_output_dir: Option<String>,
+    pub package_manager: Option<String>,
     pub engines: Vec<EngineStatus>,
 }
 
@@ -329,151 +316,81 @@ fn inspect_files(paths: Vec<String>, recursive: Option<bool>) -> Vec<FileInfo> {
     expanded.iter().map(|p| inspect_single_file(p)).collect()
 }
 
-fn probe_cli_version(candidates: &[&str], version_arg: &str) -> Option<String> {
-    for bin in candidates {
-        let mut cmd = Command::new(bin);
-        cmd.arg(version_arg);
-        #[cfg(target_os = "windows")]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
+#[tauri::command]
+async fn get_system_capabilities(
+    engine_manager: tauri::State<'_, Arc<EngineManager>>,
+) -> Result<SystemCapabilities, String> {
+    let mgr = Arc::clone(&engine_manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        let engines = mgr.list_engine_statuses();
+        let cpu_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+
+        SystemCapabilities {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            cpu_count,
+            default_clipboard_output_dir: resolve_default_clipboard_output_dir(),
+            package_manager: engines::detect_package_manager(),
+            engines,
         }
-        if let Ok(output) = cmd.output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                let first_line = text
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .map(|l| l.trim().to_string())
-                    .or_else(|| {
-                        let err = String::from_utf8_lossy(&output.stderr);
-                        err.lines()
-                            .find(|l| !l.trim().is_empty())
-                            .map(|l| l.trim().to_string())
-                    });
-                return Some(first_line.unwrap_or_else(|| "Disponibile".to_string()));
-            }
-        }
-    }
-    None
+    })
+    .await
+    .map_err(|e| format!("Errore rilevamento motori: {}", e))
 }
 
 #[tauri::command]
-fn get_system_capabilities() -> SystemCapabilities {
-    let ffmpeg_ver = probe_cli_version(
-        &[
-            "ffmpeg",
-            "/opt/homebrew/bin/ffmpeg",
-            "/usr/local/bin/ffmpeg",
-        ],
-        "-version",
-    )
-    .map(|line| {
-        line.split_whitespace()
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" ")
-    });
+async fn install_engine(
+    app: tauri::AppHandle,
+    engine_manager: tauri::State<'_, Arc<EngineManager>>,
+    engine_id: String,
+    mode: String,
+) -> Result<EngineStatus, String> {
+    let mgr = Arc::clone(&engine_manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.install_engine(&engine_id, &mode, |progress: EngineInstallProgress| {
+            let _ = app.emit("engine-install-progress", progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("Errore interno installazione motore: {}", e))?
+}
 
-    let pandoc_ver = probe_cli_version(
-        &[
-            "pandoc",
-            "/opt/homebrew/bin/pandoc",
-            "/usr/local/bin/pandoc",
-        ],
-        "--version",
-    );
+#[tauri::command]
+fn cancel_engine_install(
+    engine_manager: tauri::State<'_, Arc<EngineManager>>,
+    engine_id: String,
+) -> bool {
+    engine_manager.cancel_install(&engine_id)
+}
 
-    let magick_ver = probe_cli_version(
-        &[
-            "magick",
-            "/opt/homebrew/bin/magick",
-            "/usr/local/bin/magick",
-        ],
-        "-version",
-    )
-    .map(|line| {
-        line.split_whitespace()
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" ")
-    });
+#[tauri::command]
+fn uninstall_managed_engine(
+    engine_manager: tauri::State<'_, Arc<EngineManager>>,
+    engine_id: String,
+) -> Result<EngineStatus, String> {
+    engine_manager.uninstall_managed(&engine_id)
+}
 
-    let soffice_ver = probe_cli_version(
-        &[
-            "soffice",
-            "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-            "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
-        ],
-        "--version",
-    );
+#[tauri::command]
+fn set_custom_engine_path(
+    engine_manager: tauri::State<'_, Arc<EngineManager>>,
+    engine_id: String,
+    path: Option<String>,
+) -> Result<EngineStatus, String> {
+    engine_manager.set_custom_path(&engine_id, path)
+}
 
-    let sevenzip_ver = probe_cli_version(
-        &[
-            "7z",
-            "/opt/homebrew/bin/7z",
-            "/usr/local/bin/7z",
-            "C:\\Program Files\\7-Zip\\7z.exe",
-        ],
-        "-h",
-    )
-    .map(|_| "7-Zip".to_string());
-
-    let engines = vec![
-        EngineStatus {
-            id: "rust".into(),
-            name: "Core Rust".into(),
-            available: true,
-            version: Some("Nativo".into()),
-            role: "Immagini, Dati, Archivi".into(),
-        },
-        EngineStatus {
-            id: "ffmpeg".into(),
-            name: "FFmpeg".into(),
-            available: ffmpeg_ver.is_some(),
-            version: ffmpeg_ver,
-            role: "Video & Audio".into(),
-        },
-        EngineStatus {
-            id: "pandoc".into(),
-            name: "Pandoc".into(),
-            available: pandoc_ver.is_some(),
-            version: pandoc_ver,
-            role: "Documenti & Markdown".into(),
-        },
-        EngineStatus {
-            id: "magick".into(),
-            name: "ImageMagick".into(),
-            available: magick_ver.is_some(),
-            version: magick_ver,
-            role: "RAW, PSD & Immagini Pro".into(),
-        },
-        EngineStatus {
-            id: "soffice".into(),
-            name: "LibreOffice".into(),
-            available: soffice_ver.is_some(),
-            version: soffice_ver,
-            role: "Office (DOCX, XLSX, PPTX)".into(),
-        },
-        EngineStatus {
-            id: "7z".into(),
-            name: "7-Zip".into(),
-            available: sevenzip_ver.is_some(),
-            version: sevenzip_ver,
-            role: "Archivi estesi".into(),
-        },
-    ];
-
-    let cpu_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-
-    SystemCapabilities {
-        os: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        cpu_count,
-        default_clipboard_output_dir: resolve_default_clipboard_output_dir(),
-        engines,
+#[tauri::command]
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("URL non valido.".to_string());
     }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| format!("Impossibile aprire il link: {}", e))
 }
 
 fn resolve_default_clipboard_output_dir() -> Option<String> {
@@ -816,12 +733,16 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
-            let history_path = app
+            let app_data_dir = app
                 .path()
                 .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("omniconverter"))
-                .join("history.json");
+                .unwrap_or_else(|_| std::env::temp_dir().join("omniconverter"));
+            let history_path = app_data_dir.join("history.json");
             app.manage(Arc::new(HistoryStore::new(history_path)));
+
+            let engine_manager = Arc::new(EngineManager::new(app_data_dir));
+            engines::init_global_manager(Arc::clone(&engine_manager));
+            app.manage(engine_manager);
 
             #[cfg(desktop)]
             app.handle()
@@ -831,6 +752,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             inspect_files,
             get_system_capabilities,
+            install_engine,
+            cancel_engine_install,
+            uninstall_managed_engine,
+            set_custom_engine_path,
+            open_external_url,
             open_file_path,
             reveal_in_folder,
             convert_file,
@@ -850,6 +776,9 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 exit_watcher.stop();
                 exit_registry.cancel_all();
+                if let Some(mgr) = engines::global_manager() {
+                    mgr.cancel_all();
+                }
             }
         });
 }

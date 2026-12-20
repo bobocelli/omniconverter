@@ -23,27 +23,7 @@ pub fn supports_pair(src: &str, dst: &str) -> bool {
 }
 
 pub fn find_sevenzip() -> Option<String> {
-    let candidates = [
-        "7z",
-        "/opt/homebrew/bin/7z",
-        "/usr/local/bin/7z",
-        "C:\\Program Files\\7-Zip\\7z.exe",
-        "C:\\Program Files (x86)\\7-Zip\\7z.exe",
-    ];
-    for bin in candidates {
-        let mut cmd = Command::new(bin);
-        cmd.arg("-h");
-        #[cfg(target_os = "windows")]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                return Some(bin.to_string());
-            }
-        }
-    }
-    None
+    crate::engines::resolve_binary("7z")
 }
 
 struct TempDirGuard(PathBuf);
