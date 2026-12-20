@@ -55,6 +55,36 @@ type PickerContext =
   | { kind: "batch"; anchorRect: DOMRect }
   | null;
 
+interface PresetDraft {
+  title: string;
+  category: FileCategory;
+  targetFormat: string;
+  acceptVideoForAudio: boolean;
+  imageQuality: number;
+  imageResizeMode: "original" | "maxWidth" | "scale";
+  imageMaxWidth: number;
+  imageScalePercent: number;
+  stripMetadata: boolean;
+  jpgBackground: string;
+  videoPreset: "fast" | "balanced" | "quality";
+  videoResolution: "original" | "2160p" | "1080p" | "720p" | "480p";
+  videoTargetMb: number | null;
+  streamCopy: boolean;
+  audioBitrate: "128k" | "192k" | "256k" | "320k";
+  dataPrettyPrint: boolean;
+  csvDelimiter: "," | ";" | "\t";
+  pdfCompression: "none" | "balanced" | "strong";
+  overwritePolicy: "global" | "suffix" | "overwrite" | "skip";
+  filenameSuffix: string;
+}
+
+interface PresetModalState {
+  mode: "create" | "edit";
+  editingId: string | null;
+  draft: PresetDraft;
+  confirmDelete: boolean;
+}
+
 interface AppState {
   theme: ThemeMode;
   viewMode: QueueViewMode;
@@ -62,6 +92,9 @@ interface AppState {
   queueFilter: QueueFilter;
   selectedItemId: string | null;
   activePresetId: string | null;
+  customPresets: PresetDefinition[];
+  deletingPresetId: string | null;
+  presetModal: PresetModalState | null;
   advancedOpen: boolean;
   advancedTab: AdvancedTab;
   options: AdvancedOptions;
@@ -80,6 +113,16 @@ interface AppState {
 
 const THEME_STORAGE_KEY = "omniconverter.theme";
 const PREFS_STORAGE_KEY = "omniconverter.prefs.v1";
+const CUSTOM_PRESETS_STORAGE_KEY = "omniconverter.customPresets.v1";
+
+const PRESET_CATEGORIES: FileCategory[] = [
+  "image",
+  "video",
+  "audio",
+  "document",
+  "data",
+  "archive",
+];
 
 interface SavedPrefs {
   viewMode: "list" | "tiles";
@@ -140,7 +183,91 @@ function loadInitialTheme(): ThemeMode {
   return "light";
 }
 
+function loadCustomPresets(): PresetDefinition[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const valid: PresetDefinition[] = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== "object") continue;
+      const p = entry as Partial<PresetDefinition>;
+      if (
+        typeof p.id !== "string" ||
+        !p.id.trim() ||
+        typeof p.title !== "string" ||
+        !p.title.trim() ||
+        typeof p.targetFormat !== "string" ||
+        !p.targetFormat.trim()
+      ) {
+        continue;
+      }
+      const category: FileCategory = PRESET_CATEGORIES.includes(
+        p.category as FileCategory
+      )
+        ? (p.category as FileCategory)
+        : "image";
+      const acceptCategories: FileCategory[] =
+        Array.isArray(p.acceptCategories) && p.acceptCategories.length > 0
+          ? p.acceptCategories.filter((c): c is FileCategory =>
+              PRESET_CATEGORIES.includes(c as FileCategory)
+            )
+          : [category];
+      const optionsPatch: Partial<AdvancedOptions> =
+        p.optionsPatch && typeof p.optionsPatch === "object"
+          ? { ...p.optionsPatch }
+          : {};
+      valid.push({
+        id: p.id,
+        title: p.title.trim(),
+        subtitle:
+          typeof p.subtitle === "string" && p.subtitle.trim()
+            ? p.subtitle.trim()
+            : p.targetFormat.toUpperCase(),
+        badge:
+          typeof p.badge === "string" && p.badge.trim()
+            ? p.badge.trim()
+            : p.targetFormat.toUpperCase(),
+        category,
+        acceptCategories: acceptCategories.length > 0 ? acceptCategories : [category],
+        targetFormat: p.targetFormat.toLowerCase(),
+        icon: typeof p.icon === "string" ? p.icon : category,
+        optionsPatch,
+        isCustom: true,
+      });
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+let lastSavedCustomPresetsJson = "";
+
+function persistCustomPresetsIfChanged(): void {
+  try {
+    const serialized = JSON.stringify(state.customPresets);
+    if (serialized !== lastSavedCustomPresetsJson) {
+      localStorage.setItem(CUSTOM_PRESETS_STORAGE_KEY, serialized);
+      lastSavedCustomPresetsJson = serialized;
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function findPresetById(presetId: string | null): PresetDefinition | undefined {
+  if (!presetId) return undefined;
+  return (
+    state.customPresets.find((p) => p.id === presetId) ??
+    QUICK_PRESETS.find((p) => p.id === presetId)
+  );
+}
+
 const initialPrefs = loadSavedPrefs();
+const initialCustomPresets = loadCustomPresets();
+lastSavedCustomPresetsJson = JSON.stringify(initialCustomPresets);
 
 const state: AppState = {
   theme: loadInitialTheme(),
@@ -149,6 +276,9 @@ const state: AppState = {
   queueFilter: "all",
   selectedItemId: null,
   activePresetId: null,
+  customPresets: initialCustomPresets,
+  deletingPresetId: null,
+  presetModal: null,
   advancedOpen: initialPrefs.advancedOpen,
   advancedTab: "image",
   options: initialPrefs.options,
@@ -397,7 +527,7 @@ async function addFilePaths(
   const existingPaths = new Set(state.queue.map((item) => item.file.path));
   const activePreset =
     presetOverride ??
-    QUICK_PRESETS.find((p) => p.id === state.activePresetId) ??
+    findPresetById(state.activePresetId) ??
     null;
 
   let added = 0;
@@ -689,9 +819,10 @@ async function installPendingUpdate(): Promise<void> {
 }
 
 async function applyPreset(presetId: string): Promise<void> {
-  const preset = QUICK_PRESETS.find((p) => p.id === presetId);
+  const preset = findPresetById(presetId);
   if (!preset) return;
 
+  state.deletingPresetId = null;
   state.activePresetId = preset.id;
   state.options = {
     ...state.options,
@@ -716,6 +847,355 @@ async function applyPreset(presetId: string): Promise<void> {
     renderApp();
     await browseFiles(preset);
   }
+}
+
+function getPresetTargetFormats(category: FileCategory): FormatOption[] {
+  const list = getTargetFormatsFor(category, "");
+  return list.length > 0 ? list : FORMAT_CATALOG.filter((f) => f.popular);
+}
+
+function createDraftFromOptions(fromCurrentState: boolean): PresetDraft {
+  const focus = fromCurrentState ? getSelectedOrFirstItem() : null;
+  const srcOpts = fromCurrentState ? state.options : DEFAULT_ADVANCED_OPTIONS;
+  const focusCat =
+    focus && PRESET_CATEGORIES.includes(focus.file.category)
+      ? focus.file.category
+      : "image";
+  const formats = getPresetTargetFormats(focusCat);
+  const targetFormat =
+    focus && formats.some((f) => f.id === focus.targetFormat)
+      ? focus.targetFormat
+      : formats[0]?.id ?? "webp";
+
+  return {
+    title: "",
+    category: focusCat,
+    targetFormat,
+    acceptVideoForAudio: true,
+    imageQuality: srcOpts.imageQuality,
+    imageResizeMode: srcOpts.imageResizeMode,
+    imageMaxWidth: srcOpts.imageMaxWidth,
+    imageScalePercent: srcOpts.imageScalePercent,
+    stripMetadata: srcOpts.stripMetadata,
+    jpgBackground: srcOpts.jpgBackground,
+    videoPreset: srcOpts.videoPreset,
+    videoResolution: srcOpts.videoResolution,
+    videoTargetMb: srcOpts.videoTargetMb,
+    streamCopy: srcOpts.streamCopy,
+    audioBitrate: srcOpts.audioBitrate,
+    dataPrettyPrint: srcOpts.dataPrettyPrint,
+    csvDelimiter: srcOpts.csvDelimiter,
+    pdfCompression: srcOpts.pdfCompression,
+    overwritePolicy:
+      fromCurrentState &&
+      srcOpts.overwritePolicy !== DEFAULT_ADVANCED_OPTIONS.overwritePolicy
+        ? srcOpts.overwritePolicy
+        : "global",
+    filenameSuffix:
+      fromCurrentState &&
+      srcOpts.filenameSuffix !== DEFAULT_ADVANCED_OPTIONS.filenameSuffix
+        ? srcOpts.filenameSuffix
+        : "",
+  };
+}
+
+function createDraftFromPreset(preset: PresetDefinition): PresetDraft {
+  const merged: AdvancedOptions = {
+    ...DEFAULT_ADVANCED_OPTIONS,
+    ...preset.optionsPatch,
+  };
+  return {
+    title: preset.title,
+    category: PRESET_CATEGORIES.includes(preset.category)
+      ? preset.category
+      : "image",
+    targetFormat: preset.targetFormat,
+    acceptVideoForAudio:
+      preset.category === "audio" && preset.acceptCategories.includes("video"),
+    imageQuality: merged.imageQuality,
+    imageResizeMode: merged.imageResizeMode,
+    imageMaxWidth: merged.imageMaxWidth,
+    imageScalePercent: merged.imageScalePercent,
+    stripMetadata: merged.stripMetadata,
+    jpgBackground: merged.jpgBackground,
+    videoPreset: merged.videoPreset,
+    videoResolution: merged.videoResolution,
+    videoTargetMb: merged.videoTargetMb,
+    streamCopy: merged.streamCopy,
+    audioBitrate: merged.audioBitrate,
+    dataPrettyPrint: merged.dataPrettyPrint,
+    csvDelimiter: merged.csvDelimiter,
+    pdfCompression: merged.pdfCompression,
+    overwritePolicy: preset.optionsPatch.overwritePolicy ?? "global",
+    filenameSuffix: preset.optionsPatch.filenameSuffix ?? "",
+  };
+}
+
+function buildOptionsPatchFromDraft(draft: PresetDraft): Partial<AdvancedOptions> {
+  const patch: Partial<AdvancedOptions> = {};
+  const tgt = draft.targetFormat.toLowerCase();
+  const tgtObj = getFormatById(tgt);
+  const isLossyImg = ["jpg", "webp", "avif", "heic"].includes(tgt);
+  const isAudioLossy = ["mp3", "m4a", "aac", "ogg", "opus"].includes(tgt);
+
+  if (draft.category === "image") {
+    if (tgt === "pdf") {
+      patch.pdfCompression = draft.pdfCompression;
+      patch.jpgBackground = draft.jpgBackground;
+    } else {
+      if (isLossyImg) patch.imageQuality = draft.imageQuality;
+      patch.imageResizeMode = draft.imageResizeMode;
+      if (draft.imageResizeMode === "maxWidth") {
+        patch.imageMaxWidth = draft.imageMaxWidth;
+      } else if (draft.imageResizeMode === "scale") {
+        patch.imageScalePercent = draft.imageScalePercent;
+      }
+      patch.stripMetadata = draft.stripMetadata;
+      if (tgt === "jpg") {
+        patch.jpgBackground = draft.jpgBackground;
+      }
+    }
+  } else if (draft.category === "video") {
+    if (tgtObj?.category === "audio") {
+      if (isAudioLossy) patch.audioBitrate = draft.audioBitrate;
+      patch.stripMetadata = draft.stripMetadata;
+    } else if (tgt === "gif") {
+      patch.videoResolution = draft.videoResolution;
+    } else {
+      patch.streamCopy = draft.streamCopy;
+      patch.stripMetadata = draft.stripMetadata;
+      if (!draft.streamCopy) {
+        patch.videoPreset = draft.videoPreset;
+        patch.videoResolution = draft.videoResolution;
+        patch.audioBitrate = draft.audioBitrate;
+        patch.videoTargetMb = draft.videoTargetMb;
+      }
+    }
+  } else if (draft.category === "audio") {
+    if (isAudioLossy) patch.audioBitrate = draft.audioBitrate;
+    patch.stripMetadata = draft.stripMetadata;
+  } else if (draft.category === "document") {
+    if (tgt === "pdf") {
+      patch.pdfCompression = draft.pdfCompression;
+    }
+  } else if (draft.category === "data") {
+    patch.dataPrettyPrint = draft.dataPrettyPrint;
+    patch.csvDelimiter = draft.csvDelimiter;
+  }
+
+  if (draft.overwritePolicy !== "global") {
+    patch.overwritePolicy = draft.overwritePolicy;
+  }
+  if (draft.filenameSuffix.trim() !== "") {
+    patch.filenameSuffix = draft.filenameSuffix.trim();
+  }
+
+  return patch;
+}
+
+function buildPresetSubtitle(draft: PresetDraft): string {
+  const tgt = draft.targetFormat.toUpperCase();
+  const tgtLower = draft.targetFormat.toLowerCase();
+  const tgtObj = getFormatById(tgtLower);
+  const parts: string[] = [tgt];
+
+  if (draft.category === "image") {
+    if (tgtLower === "pdf") {
+      parts.push(`PDF ${draft.pdfCompression}`);
+    } else {
+      if (["jpg", "webp", "avif", "heic"].includes(tgtLower)) {
+        parts.push(`Qualità ${draft.imageQuality}%`);
+      } else {
+        parts.push("Lossless");
+      }
+      if (draft.imageResizeMode === "maxWidth") {
+        parts.push(`Max ${draft.imageMaxWidth}px`);
+      } else if (draft.imageResizeMode === "scale") {
+        parts.push(`Scala ${draft.imageScalePercent}%`);
+      }
+      if (draft.stripMetadata) parts.push("EXIF rimossi");
+    }
+  } else if (draft.category === "video") {
+    if (tgtObj?.category === "audio") {
+      parts.push(
+        ["wav", "flac"].includes(tgtLower) ? "Lossless" : draft.audioBitrate
+      );
+      if (draft.stripMetadata) parts.push("Tag rimossi");
+    } else if (tgtLower === "gif") {
+      parts.push(
+        draft.videoResolution === "original"
+          ? "GIF 15 fps"
+          : `GIF ${draft.videoResolution}`
+      );
+    } else if (draft.streamCopy) {
+      parts.push("Remux");
+    } else {
+      parts.push(draft.videoPreset);
+      if (draft.videoResolution !== "original") parts.push(draft.videoResolution);
+      if (draft.videoTargetMb) parts.push(`≤ ${draft.videoTargetMb} MB`);
+    }
+  } else if (draft.category === "audio") {
+    parts.push(
+      ["wav", "flac"].includes(tgtLower) ? "Lossless" : draft.audioBitrate
+    );
+    if (draft.acceptVideoForAudio) parts.push("anche da video");
+    if (draft.stripMetadata) parts.push("Tag rimossi");
+  } else if (draft.category === "document") {
+    if (tgtLower === "pdf") parts.push(`Compressione ${draft.pdfCompression}`);
+  } else if (draft.category === "data") {
+    parts.push(draft.dataPrettyPrint ? "Pretty" : "Compatto");
+    if (tgtLower === "csv") {
+      parts.push(
+        draft.csvDelimiter === ";"
+          ? "CSV ;"
+          : draft.csvDelimiter === "\t"
+          ? "CSV Tab"
+          : "CSV ,"
+      );
+    }
+  }
+
+  if (draft.filenameSuffix.trim()) {
+    parts.push(`suffisso ${draft.filenameSuffix.trim()}`);
+  }
+
+  return parts.join(" · ");
+}
+
+function getPresetModalElement(): HTMLDialogElement | null {
+  return document.getElementById("preset-modal") as HTMLDialogElement | null;
+}
+
+function openPresetModal(
+  mode: "create" | "edit",
+  fromCurrentOptions = false,
+  presetId?: string
+): void {
+  state.enginesOpen = false;
+  state.picker = null;
+  state.deletingPresetId = null;
+
+  let draft: PresetDraft;
+  let editingId: string | null = null;
+
+  if (mode === "edit" && presetId) {
+    const existing = state.customPresets.find((p) => p.id === presetId);
+    if (!existing) return;
+    draft = createDraftFromPreset(existing);
+    editingId = existing.id;
+  } else {
+    draft = createDraftFromOptions(fromCurrentOptions);
+  }
+
+  state.presetModal = {
+    mode,
+    editingId,
+    draft,
+    confirmDelete: false,
+  };
+
+  const dialog = getPresetModalElement();
+  if (!dialog) return;
+  renderPresetModalContent();
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+  const titleInput = dialog.querySelector<HTMLInputElement>("#preset-title-input");
+  if (titleInput) {
+    titleInput.focus();
+    titleInput.setSelectionRange(titleInput.value.length, titleInput.value.length);
+  }
+}
+
+function closePresetModal(): void {
+  const dialog = getPresetModalElement();
+  state.presetModal = null;
+  if (dialog && dialog.open) {
+    dialog.close();
+  }
+}
+
+function savePresetFromModal(): void {
+  const modal = state.presetModal;
+  if (!modal) return;
+
+  const title = modal.draft.title.trim();
+  if (!title) {
+    const input = getPresetModalElement()?.querySelector<HTMLInputElement>(
+      "#preset-title-input"
+    );
+    input?.focus();
+    showToast("Inserisci un nome per il preset");
+    return;
+  }
+
+  const draft = modal.draft;
+  const acceptCategories: FileCategory[] =
+    draft.category === "audio" && draft.acceptVideoForAudio
+      ? ["video", "audio"]
+      : [draft.category];
+  const optionsPatch = buildOptionsPatchFromDraft(draft);
+  const subtitle = buildPresetSubtitle(draft);
+  const badge = draft.targetFormat.toUpperCase();
+
+  if (modal.mode === "edit" && modal.editingId) {
+    const idx = state.customPresets.findIndex((p) => p.id === modal.editingId);
+    if (idx !== -1) {
+      state.customPresets[idx] = {
+        ...state.customPresets[idx],
+        title,
+        subtitle,
+        badge,
+        category: draft.category,
+        acceptCategories,
+        targetFormat: draft.targetFormat.toLowerCase(),
+        icon: draft.category,
+        optionsPatch,
+        isCustom: true,
+      };
+    }
+    closePresetModal();
+    renderApp();
+    showToast(`Preset "${title}" aggiornato`);
+  } else {
+    const newPreset: PresetDefinition = {
+      id: `custom-${uid()}`,
+      title,
+      subtitle,
+      badge,
+      category: draft.category,
+      acceptCategories,
+      targetFormat: draft.targetFormat.toLowerCase(),
+      icon: draft.category,
+      optionsPatch,
+      isCustom: true,
+    };
+    state.customPresets.push(newPreset);
+    closePresetModal();
+    renderApp();
+    showToast(`Preset "${title}" salvato`);
+  }
+}
+
+function deleteCustomPreset(presetId: string): void {
+  const target = state.customPresets.find((p) => p.id === presetId);
+  if (!target) return;
+
+  state.customPresets = state.customPresets.filter((p) => p.id !== presetId);
+  if (state.activePresetId === presetId) {
+    state.activePresetId = null;
+  }
+  for (const item of state.queue) {
+    if (item.activePresetId === presetId) {
+      item.activePresetId = null;
+    }
+  }
+  state.deletingPresetId = null;
+  if (state.presetModal?.editingId === presetId) {
+    closePresetModal();
+  }
+  renderApp();
+  showToast(`Preset "${target.title}" eliminato`);
 }
 
 function getPickerFormats(): FormatOption[] {
@@ -1112,6 +1592,96 @@ function renderSidebar(): string {
             ${ICONS.folder}
             <span>Cartella</span>
           </button>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="sidebar-section-head">
+            <p class="sidebar-label">I miei preset</p>
+            <button
+              type="button"
+              class="sidebar-add-preset-btn"
+              data-action="open-preset-modal"
+              title="Crea nuovo preset personalizzato"
+              aria-label="Crea nuovo preset personalizzato"
+            >
+              ${ICONS.plus}
+            </button>
+          </div>
+          ${
+            state.customPresets.length === 0
+              ? `
+                <button
+                  type="button"
+                  class="preset-create-empty-btn"
+                  data-action="open-preset-modal"
+                  title="Salva una combinazione di formato e opzioni riutilizzabile"
+                >
+                  ${ICONS.plus}
+                  <span>Nuovo preset</span>
+                </button>
+              `
+              : state.customPresets
+                  .map((preset) => {
+                    const isActive = state.activePresetId === preset.id;
+                    const isDeleting = state.deletingPresetId === preset.id;
+                    if (isDeleting) {
+                      return `
+                        <div class="preset-confirm-row" role="group" aria-label="Conferma eliminazione preset">
+                          <span class="preset-confirm-text" title="${escapeHtml(preset.title)}">Eliminare?</span>
+                          <div class="preset-confirm-actions">
+                            <button
+                              type="button"
+                              class="preset-confirm-btn danger"
+                              data-action="confirm-delete-preset"
+                              data-preset-id="${preset.id}"
+                            >Sì</button>
+                            <button
+                              type="button"
+                              class="preset-confirm-btn"
+                              data-action="cancel-delete-preset"
+                            >No</button>
+                          </div>
+                        </div>
+                      `;
+                    }
+                    return `
+                      <div class="preset-custom-row ${isActive ? "active" : ""}">
+                        <button
+                          type="button"
+                          class="preset-nav-item custom ${isActive ? "active" : ""}"
+                          data-action="apply-preset"
+                          data-preset-id="${preset.id}"
+                          title="${escapeHtml(preset.subtitle)}"
+                        >
+                          <span class="preset-nav-title-wrap">
+                            <span class="preset-mini-badge">${escapeHtml(preset.badge)}</span>
+                            <span class="preset-nav-title">${escapeHtml(preset.title)}</span>
+                          </span>
+                          ${isActive ? ICONS.check : ""}
+                        </button>
+                        <div class="preset-row-actions">
+                          <button
+                            type="button"
+                            class="preset-row-icon-btn"
+                            data-action="edit-preset"
+                            data-preset-id="${preset.id}"
+                            title="Modifica preset"
+                            aria-label="Modifica preset ${escapeHtml(preset.title)}"
+                          >${ICONS.edit}</button>
+                          <button
+                            type="button"
+                            class="preset-row-icon-btn danger"
+                            data-action="ask-delete-preset"
+                            data-preset-id="${preset.id}"
+                            title="Elimina preset"
+                            aria-label="Elimina preset ${escapeHtml(preset.title)}"
+                          >${ICONS.trash}</button>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join("")
+          }
         </div>
 
         <div class="sidebar-section">
@@ -1572,7 +2142,13 @@ function renderAdvancedPanel(): string {
             <button type="button" class="adv-tab ${state.advancedTab === "data" ? "active" : ""}" data-action="set-adv-tab" data-tab="data">Dati / PDF</button>
             <button type="button" class="adv-tab ${state.advancedTab === "general" ? "active" : ""}" data-action="set-adv-tab" data-tab="general">Output</button>
           </div>
-          <button type="button" class="link-btn" data-action="reset-options">Ripristina</button>
+          <div class="adv-top-actions">
+            <button type="button" class="link-btn accent" data-action="save-current-as-preset" title="Salva le opzioni correnti come preset personalizzato">
+              ${ICONS.bookmark}
+              <span>Salva preset</span>
+            </button>
+            <button type="button" class="link-btn" data-action="reset-options">Ripristina</button>
+          </div>
         </div>
 
         <div class="adv-grid">${fieldsHtml}</div>
@@ -2166,8 +2742,636 @@ function renderFormatPickerListItems(): string {
   return html;
 }
 
+function renderPresetModalFields(draft: PresetDraft): string {
+  const tgt = draft.targetFormat.toLowerCase();
+  const tgtObj = getFormatById(tgt);
+  const isLossyImg = ["jpg", "webp", "avif", "heic"].includes(tgt);
+  const isAudioLossy = ["mp3", "m4a", "aac", "ogg", "opus"].includes(tgt);
+
+  if (draft.category === "image") {
+    if (tgt === "pdf") {
+      return `
+        <div class="adv-field">
+          <span class="adv-label">Compressione PDF</span>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${draft.pdfCompression === "none" ? "active" : ""}" data-pm-set="pdfCompression" data-value="none">No</button>
+            <button type="button" class="seg-btn ${draft.pdfCompression === "balanced" ? "active" : ""}" data-pm-set="pdfCompression" data-value="balanced">Media</button>
+            <button type="button" class="seg-btn ${draft.pdfCompression === "strong" ? "active" : ""}" data-pm-set="pdfCompression" data-value="strong">Forte</button>
+          </div>
+        </div>
+        <div class="adv-field">
+          <span class="adv-label">Sfondo trasparenze</span>
+          <div class="color-pick-row">
+            <input type="color" class="color-swatch" value="${escapeHtml(draft.jpgBackground)}" data-pm-live="jpgBackground" />
+            <span class="adv-val tabular" id="pm-val-jpgBackground">${escapeHtml(draft.jpgBackground.toUpperCase())}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      ${
+        isLossyImg
+          ? `
+            <div class="adv-field">
+              <div class="adv-field-head">
+                <label class="adv-label" for="pm-img-quality">Qualità</label>
+                <span class="adv-val tabular" id="pm-val-imageQuality">${draft.imageQuality}%</span>
+              </div>
+              <input id="pm-img-quality" class="range-input" type="range" min="10" max="100" step="1" value="${draft.imageQuality}" data-pm-range="imageQuality" />
+            </div>
+          `
+          : `
+            <div class="adv-field adv-field-hint">
+              <span class="adv-label">Qualità (${escapeHtml(tgt.toUpperCase())})</span>
+              <span class="adv-hint">Formato lossless: qualità originale preservata.</span>
+            </div>
+          `
+      }
+      <div class="adv-field">
+        <span class="adv-label">Ridimensiona</span>
+        <div class="segmented">
+          <button type="button" class="seg-btn ${draft.imageResizeMode === "original" ? "active" : ""}" data-pm-set="imageResizeMode" data-value="original">Orig.</button>
+          <button type="button" class="seg-btn ${draft.imageResizeMode === "maxWidth" ? "active" : ""}" data-pm-set="imageResizeMode" data-value="maxWidth">Max px</button>
+          <button type="button" class="seg-btn ${draft.imageResizeMode === "scale" ? "active" : ""}" data-pm-set="imageResizeMode" data-value="scale">Scala %</button>
+        </div>
+      </div>
+      ${
+        draft.imageResizeMode === "maxWidth"
+          ? `
+            <div class="adv-field">
+              <label class="adv-label" for="pm-img-maxw">Larghezza max (px)</label>
+              <input id="pm-img-maxw" class="input-box" type="number" min="32" max="16000" step="10" value="${draft.imageMaxWidth}" data-pm-number="imageMaxWidth" />
+            </div>
+          `
+          : draft.imageResizeMode === "scale"
+          ? `
+            <div class="adv-field">
+              <div class="adv-field-head">
+                <label class="adv-label" for="pm-img-scale">Scala</label>
+                <span class="adv-val tabular" id="pm-val-imageScalePercent">${draft.imageScalePercent}%</span>
+              </div>
+              <input id="pm-img-scale" class="range-input" type="range" min="10" max="200" step="5" value="${draft.imageScalePercent}" data-pm-range="imageScalePercent" />
+            </div>
+          `
+          : ""
+      }
+      <div class="adv-field" style="justify-content: center;">
+        <button type="button" class="switch-inline" data-pm-toggle="stripMetadata">
+          <span class="adv-label" style="color: var(--text-primary);">Rimuovi EXIF (Privacy)</span>
+          <span class="switch-track ${draft.stripMetadata ? "on" : ""}"></span>
+        </button>
+      </div>
+      ${
+        tgt === "jpg"
+          ? `
+            <div class="adv-field">
+              <span class="adv-label">Sfondo trasparenze</span>
+              <div class="color-pick-row">
+                <input type="color" class="color-swatch" value="${escapeHtml(draft.jpgBackground)}" data-pm-live="jpgBackground" />
+                <span class="adv-val tabular" id="pm-val-jpgBackground">${escapeHtml(draft.jpgBackground.toUpperCase())}</span>
+              </div>
+            </div>
+          `
+          : ""
+      }
+    `;
+  }
+
+  if (draft.category === "video") {
+    if (tgtObj?.category === "audio") {
+      return `
+        ${
+          isAudioLossy
+            ? `
+              <div class="adv-field">
+                <div class="adv-field-head">
+                  <span class="adv-label">Bitrate Audio</span>
+                  <span class="adv-val tabular">${draft.audioBitrate}</span>
+                </div>
+                <div class="segmented">
+                  <button type="button" class="seg-btn ${draft.audioBitrate === "128k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="128k">128k</button>
+                  <button type="button" class="seg-btn ${draft.audioBitrate === "192k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="192k">192k</button>
+                  <button type="button" class="seg-btn ${draft.audioBitrate === "256k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="256k">256k</button>
+                  <button type="button" class="seg-btn ${draft.audioBitrate === "320k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="320k">320k</button>
+                </div>
+              </div>
+            `
+            : `
+              <div class="adv-field adv-field-hint">
+                <span class="adv-label">Audio Lossless (${escapeHtml(tgt.toUpperCase())})</span>
+                <span class="adv-hint">Nessuna compressione distruttiva.</span>
+              </div>
+            `
+        }
+        <div class="adv-field" style="justify-content: center;">
+          <button type="button" class="switch-inline" data-pm-toggle="stripMetadata">
+            <span class="adv-label" style="color: var(--text-primary);">Rimuovi metadati / Tag</span>
+            <span class="switch-track ${draft.stripMetadata ? "on" : ""}"></span>
+          </button>
+        </div>
+      `;
+    }
+
+    if (tgt === "gif") {
+      return `
+        <div class="adv-field">
+          <label class="adv-label" for="pm-video-res">Risoluzione GIF</label>
+          <select id="pm-video-res" class="select-box" data-pm-select="videoResolution">
+            <option value="original" ${draft.videoResolution === "original" ? "selected" : ""}>Originale (max 720px)</option>
+            <option value="1080p" ${draft.videoResolution === "1080p" ? "selected" : ""}>1080p</option>
+            <option value="720p" ${draft.videoResolution === "720p" ? "selected" : ""}>720p</option>
+            <option value="480p" ${draft.videoResolution === "480p" ? "selected" : ""}>480p (consigliata)</option>
+          </select>
+        </div>
+        <div class="adv-field adv-field-hint">
+          <span class="adv-label">GIF Palette 256</span>
+          <span class="adv-hint">Ottimizzazione adattiva a 15 fps con FFmpeg.</span>
+        </div>
+      `;
+    }
+
+    const dim = draft.streamCopy ? "is-dimmed" : "";
+    const dis = draft.streamCopy ? "disabled" : "";
+    return `
+      <div class="adv-field ${dim}">
+        <span class="adv-label">Profilo FFmpeg</span>
+        <div class="segmented">
+          <button type="button" class="seg-btn ${draft.videoPreset === "fast" ? "active" : ""}" data-pm-set="videoPreset" data-value="fast" ${dis}>Veloce</button>
+          <button type="button" class="seg-btn ${draft.videoPreset === "balanced" ? "active" : ""}" data-pm-set="videoPreset" data-value="balanced" ${dis}>Bilanc.</button>
+          <button type="button" class="seg-btn ${draft.videoPreset === "quality" ? "active" : ""}" data-pm-set="videoPreset" data-value="quality" ${dis}>Qualità</button>
+        </div>
+      </div>
+      <div class="adv-field ${dim}">
+        <label class="adv-label" for="pm-video-res">Risoluzione</label>
+        <select id="pm-video-res" class="select-box" data-pm-select="videoResolution" ${dis}>
+          <option value="original" ${draft.videoResolution === "original" ? "selected" : ""}>Originale</option>
+          <option value="2160p" ${draft.videoResolution === "2160p" ? "selected" : ""}>4K (2160p)</option>
+          <option value="1080p" ${draft.videoResolution === "1080p" ? "selected" : ""}>1080p</option>
+          <option value="720p" ${draft.videoResolution === "720p" ? "selected" : ""}>720p</option>
+          <option value="480p" ${draft.videoResolution === "480p" ? "selected" : ""}>480p</option>
+        </select>
+      </div>
+      <div class="adv-field ${dim}">
+        <div class="adv-field-head">
+          <span class="adv-label">Bitrate Audio</span>
+          <span class="adv-val tabular">${draft.audioBitrate}</span>
+        </div>
+        <div class="segmented">
+          <button type="button" class="seg-btn ${draft.audioBitrate === "128k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="128k" ${dis}>128k</button>
+          <button type="button" class="seg-btn ${draft.audioBitrate === "192k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="192k" ${dis}>192k</button>
+          <button type="button" class="seg-btn ${draft.audioBitrate === "256k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="256k" ${dis}>256k</button>
+          <button type="button" class="seg-btn ${draft.audioBitrate === "320k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="320k" ${dis}>320k</button>
+        </div>
+      </div>
+      <div class="adv-field ${dim}">
+        <label class="adv-label" for="pm-target-mb">Limite dimensione (MB)</label>
+        <input id="pm-target-mb" class="input-box" type="number" min="1" max="4096" step="0.5" placeholder="Es. 9.5 (opzionale)" value="${draft.videoTargetMb ?? ""}" data-pm-nullable-number="videoTargetMb" ${dis} />
+      </div>
+      <div class="adv-field" style="justify-content: center;">
+        <button type="button" class="switch-inline" data-pm-toggle="streamCopy">
+          <span class="adv-label" style="color: var(--text-primary);">Copia diretta (Remux)</span>
+          <span class="switch-track ${draft.streamCopy ? "on" : ""}"></span>
+        </button>
+      </div>
+      <div class="adv-field" style="justify-content: center;">
+        <button type="button" class="switch-inline" data-pm-toggle="stripMetadata">
+          <span class="adv-label" style="color: var(--text-primary);">Rimuovi metadati</span>
+          <span class="switch-track ${draft.stripMetadata ? "on" : ""}"></span>
+        </button>
+      </div>
+    `;
+  }
+
+  if (draft.category === "audio") {
+    return `
+      ${
+        isAudioLossy
+          ? `
+            <div class="adv-field">
+              <div class="adv-field-head">
+                <span class="adv-label">Qualità Audio (Bitrate)</span>
+                <span class="adv-val tabular">${draft.audioBitrate}</span>
+              </div>
+              <div class="segmented">
+                <button type="button" class="seg-btn ${draft.audioBitrate === "128k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="128k">128k</button>
+                <button type="button" class="seg-btn ${draft.audioBitrate === "192k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="192k">192k</button>
+                <button type="button" class="seg-btn ${draft.audioBitrate === "256k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="256k">256k</button>
+                <button type="button" class="seg-btn ${draft.audioBitrate === "320k" ? "active" : ""}" data-pm-set="audioBitrate" data-value="320k">320k</button>
+              </div>
+            </div>
+          `
+          : `
+            <div class="adv-field adv-field-hint">
+              <span class="adv-label">Audio Lossless (${escapeHtml(tgt.toUpperCase())})</span>
+              <span class="adv-hint">Qualità originale senza perdita.</span>
+            </div>
+          `
+      }
+      <div class="adv-field" style="justify-content: center;">
+        <button type="button" class="switch-inline" data-pm-toggle="acceptVideoForAudio">
+          <span class="adv-label" style="color: var(--text-primary);">Accetta anche video (estrai audio)</span>
+          <span class="switch-track ${draft.acceptVideoForAudio ? "on" : ""}"></span>
+        </button>
+      </div>
+      <div class="adv-field" style="justify-content: center;">
+        <button type="button" class="switch-inline" data-pm-toggle="stripMetadata">
+          <span class="adv-label" style="color: var(--text-primary);">Rimuovi metadati / Tag</span>
+          <span class="switch-track ${draft.stripMetadata ? "on" : ""}"></span>
+        </button>
+      </div>
+    `;
+  }
+
+  if (draft.category === "document") {
+    if (tgt === "pdf") {
+      return `
+        <div class="adv-field">
+          <span class="adv-label">Compressione PDF</span>
+          <div class="segmented">
+            <button type="button" class="seg-btn ${draft.pdfCompression === "none" ? "active" : ""}" data-pm-set="pdfCompression" data-value="none">No</button>
+            <button type="button" class="seg-btn ${draft.pdfCompression === "balanced" ? "active" : ""}" data-pm-set="pdfCompression" data-value="balanced">Media</button>
+            <button type="button" class="seg-btn ${draft.pdfCompression === "strong" ? "active" : ""}" data-pm-set="pdfCompression" data-value="strong">Forte</button>
+          </div>
+        </div>
+      `;
+    }
+    return `
+      <div class="adv-field adv-field-hint">
+        <span class="adv-label">Documento (${escapeHtml(tgt.toUpperCase())})</span>
+        <span class="adv-hint">Conversione standard UTF-8 senza parametri aggiuntivi.</span>
+      </div>
+    `;
+  }
+
+  if (draft.category === "data") {
+    return `
+      <div class="adv-field" style="justify-content: center;">
+        <button type="button" class="switch-inline" data-pm-toggle="dataPrettyPrint">
+          <span class="adv-label" style="color: var(--text-primary);">Pretty-Print JSON/YAML</span>
+          <span class="switch-track ${draft.dataPrettyPrint ? "on" : ""}"></span>
+        </button>
+      </div>
+      <div class="adv-field">
+        <span class="adv-label">Separatore CSV</span>
+        <div class="segmented">
+          <button type="button" class="seg-btn ${draft.csvDelimiter === "," ? "active" : ""}" data-pm-set="csvDelimiter" data-value=",">,</button>
+          <button type="button" class="seg-btn ${draft.csvDelimiter === ";" ? "active" : ""}" data-pm-set="csvDelimiter" data-value=";">;</button>
+          <button type="button" class="seg-btn ${draft.csvDelimiter === "\t" ? "active" : ""}" data-pm-set="csvDelimiter" data-value="\t">Tab</button>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="adv-field adv-field-hint">
+      <span class="adv-label">Archivio (${escapeHtml(tgt.toUpperCase())})</span>
+      <span class="adv-hint">Ricompressione locale con protezione percorsi.</span>
+    </div>
+  `;
+}
+
+function renderPresetModalContent(): void {
+  const dialog = getPresetModalElement();
+  const modal = state.presetModal;
+  if (!dialog || !modal) return;
+
+  const { draft, mode, confirmDelete } = modal;
+  const formats = getPresetTargetFormats(draft.category);
+  const summary = buildPresetSubtitle(draft);
+  const canSave = draft.title.trim().length > 0;
+
+  dialog.innerHTML = `
+    <form class="preset-modal-shell" id="preset-modal-form" novalidate>
+      <header class="preset-modal-head">
+        <div>
+          <h1 class="preset-modal-title" id="preset-modal-title">
+            ${mode === "edit" ? "Modifica preset" : "Nuovo preset personalizzato"}
+          </h1>
+          <p class="preset-modal-sub">
+            Salva formato e opzioni per applicarli con un clic dalla sidebar.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="mini-icon-btn"
+          data-pm-action="close"
+          aria-label="Chiudi finestra preset"
+          title="Chiudi (Esc)"
+        >
+          ${ICONS.x}
+        </button>
+      </header>
+
+      <div class="preset-modal-body">
+        <div class="pm-row-2">
+          <div class="adv-field">
+            <label class="adv-label" for="preset-title-input">Nome preset</label>
+            <input
+              id="preset-title-input"
+              class="input-box"
+              type="text"
+              maxlength="40"
+              placeholder="Es. Foto Web 1200px, Audio Podcast..."
+              value="${escapeHtml(draft.title)}"
+              data-pm-live="title"
+              autocomplete="off"
+              autofocus
+            />
+          </div>
+
+          <div class="adv-field">
+            <label class="adv-label" for="pm-target-format">Formato di destinazione</label>
+            <select id="pm-target-format" class="select-box" data-pm-select="targetFormat">
+              ${formats
+                .map(
+                  (fmt) => `
+                <option value="${escapeHtml(fmt.id)}" ${fmt.id === draft.targetFormat ? "selected" : ""}>
+                  ${escapeHtml(fmt.label)} — ${escapeHtml(fmt.description)}
+                </option>
+              `
+                )
+                .join("")}
+            </select>
+          </div>
+        </div>
+
+        <div class="adv-field">
+          <span class="adv-label">Categoria file sorgente</span>
+          <div class="pm-cat-pills" role="group" aria-label="Categoria file sorgente">
+            ${PRESET_CATEGORIES.map((cat) => {
+              const active = draft.category === cat;
+              return `
+                <button
+                  type="button"
+                  class="pm-cat-pill ${active ? "active" : ""}"
+                  data-pm-category="${cat}"
+                >
+                  ${getCategoryIcon(cat)}
+                  <span>${escapeHtml(CATEGORY_META[cat].label)}</span>
+                </button>
+              `;
+            }).join("")}
+          </div>
+        </div>
+
+        <div class="pm-section-box">
+          <div class="pm-section-label">Opzioni di conversione</div>
+          <div class="pm-options-grid">
+            ${renderPresetModalFields(draft)}
+          </div>
+        </div>
+
+        <div class="pm-section-box compact">
+          <div class="pm-section-label">Output (opzionale — lascia predefinito per usare le impostazioni globali)</div>
+          <div class="pm-row-2">
+            <div class="adv-field">
+              <span class="adv-label">Se esiste già</span>
+              <div class="segmented">
+                <button type="button" class="seg-btn ${draft.overwritePolicy === "global" ? "active" : ""}" data-pm-set="overwritePolicy" data-value="global">Globale</button>
+                <button type="button" class="seg-btn ${draft.overwritePolicy === "suffix" ? "active" : ""}" data-pm-set="overwritePolicy" data-value="suffix">Suffisso</button>
+                <button type="button" class="seg-btn ${draft.overwritePolicy === "overwrite" ? "active" : ""}" data-pm-set="overwritePolicy" data-value="overwrite">Sovrascr.</button>
+                <button type="button" class="seg-btn ${draft.overwritePolicy === "skip" ? "active" : ""}" data-pm-set="overwritePolicy" data-value="skip">Salta</button>
+              </div>
+            </div>
+            <div class="adv-field">
+              <label class="adv-label" for="pm-suffix">Suffisso nome file</label>
+              <input
+                id="pm-suffix"
+                class="input-box"
+                type="text"
+                maxlength="24"
+                placeholder="Globale (es. _web)"
+                value="${escapeHtml(draft.filenameSuffix)}"
+                data-pm-live="filenameSuffix"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="pm-summary-strip">
+          <span class="pm-summary-label">Riepilogo</span>
+          <span class="pm-summary-text tabular" id="pm-summary-live">${escapeHtml(summary)}</span>
+        </div>
+      </div>
+
+      <footer class="preset-modal-foot">
+        <div class="pm-foot-left">
+          ${
+            mode === "edit" && modal.editingId
+              ? confirmDelete
+                ? `
+                  <span class="pm-delete-confirm-text">Eliminare definitivamente?</span>
+                  <button type="button" class="btn-fluent-danger compact" data-pm-action="confirm-delete">Elimina</button>
+                  <button type="button" class="btn-fluent-secondary compact" data-pm-action="cancel-delete">Annulla</button>
+                `
+                : `
+                  <button type="button" class="pm-delete-trigger" data-pm-action="ask-delete">
+                    ${ICONS.trash}
+                    <span>Elimina preset</span>
+                  </button>
+                `
+              : ""
+          }
+        </div>
+        <div class="pm-foot-right">
+          <button type="button" class="btn-fluent-secondary" data-pm-action="close">Annulla</button>
+          <button
+            type="submit"
+            class="btn-fluent-primary"
+            id="pm-save-btn"
+            ${canSave ? "" : "disabled"}
+          >
+            ${ICONS.check}
+            <span>${mode === "edit" ? "Salva modifiche" : "Crea preset"}</span>
+          </button>
+        </div>
+      </footer>
+    </form>
+  `;
+}
+
+function updatePresetModalLiveSummary(): void {
+  const modal = state.presetModal;
+  const dialog = getPresetModalElement();
+  if (!modal || !dialog) return;
+
+  const summaryEl = dialog.querySelector<HTMLElement>("#pm-summary-live");
+  if (summaryEl) {
+    summaryEl.textContent = buildPresetSubtitle(modal.draft);
+  }
+  const saveBtn = dialog.querySelector<HTMLButtonElement>("#pm-save-btn");
+  if (saveBtn) {
+    saveBtn.disabled = modal.draft.title.trim().length === 0;
+  }
+}
+
+function setupPresetModalDialog(): void {
+  if (getPresetModalElement()) return;
+
+  const dialog = document.createElement("dialog");
+  dialog.id = "preset-modal";
+  dialog.className = "preset-modal";
+  dialog.setAttribute("closedby", "any");
+  dialog.setAttribute("aria-labelledby", "preset-modal-title");
+  document.body.appendChild(dialog);
+
+  // Sync state and reset returnValue whenever closed (Esc, backdrop, button)
+  dialog.addEventListener("close", () => {
+    dialog.returnValue = "";
+    state.presetModal = null;
+  });
+
+  // Fallback for WebViews/browsers without native closedby="any" support
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutside = (ev: PointerEvent): boolean => {
+      const r = dialog.getBoundingClientRect();
+      return (
+        ev.clientX < r.left ||
+        ev.clientX > r.right ||
+        ev.clientY < r.top ||
+        ev.clientY > r.bottom
+      );
+    };
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (ev) => {
+      pressedOutside = isOutside(ev);
+    });
+    dialog.addEventListener("pointerup", (ev) => {
+      if (pressedOutside && isOutside(ev)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    });
+  }
+
+  dialog.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    savePresetFromModal();
+  });
+
+  dialog.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target || !state.presetModal) return;
+
+    const actionEl = target.closest<HTMLElement>("[data-pm-action]");
+    if (actionEl) {
+      const act = actionEl.dataset.pmAction;
+      if (act === "close") {
+        closePresetModal();
+      } else if (act === "ask-delete") {
+        state.presetModal.confirmDelete = true;
+        renderPresetModalContent();
+      } else if (act === "cancel-delete") {
+        state.presetModal.confirmDelete = false;
+        renderPresetModalContent();
+      } else if (act === "confirm-delete" && state.presetModal.editingId) {
+        deleteCustomPreset(state.presetModal.editingId);
+      }
+      return;
+    }
+
+    const catEl = target.closest<HTMLElement>("[data-pm-category]");
+    if (catEl) {
+      const cat = catEl.dataset.pmCategory as FileCategory | undefined;
+      if (cat && PRESET_CATEGORIES.includes(cat)) {
+        state.presetModal.draft.category = cat;
+        const formats = getPresetTargetFormats(cat);
+        if (!formats.some((f) => f.id === state.presetModal!.draft.targetFormat)) {
+          state.presetModal.draft.targetFormat = formats[0]?.id ?? "webp";
+        }
+        renderPresetModalContent();
+      }
+      return;
+    }
+
+    const setEl = target.closest<HTMLElement>("[data-pm-set]");
+    if (setEl) {
+      const key = setEl.dataset.pmSet as keyof PresetDraft | undefined;
+      const val = setEl.dataset.value;
+      if (key && val !== undefined) {
+        (state.presetModal.draft as unknown as Record<string, unknown>)[key] = val;
+        renderPresetModalContent();
+      }
+      return;
+    }
+
+    const toggleEl = target.closest<HTMLElement>("[data-pm-toggle]");
+    if (toggleEl) {
+      const key = toggleEl.dataset.pmToggle as keyof PresetDraft | undefined;
+      if (key) {
+        const cur = Boolean(state.presetModal.draft[key]);
+        (state.presetModal.draft as unknown as Record<string, unknown>)[key] = !cur;
+        renderPresetModalContent();
+      }
+    }
+  });
+
+  dialog.addEventListener("input", (ev) => {
+    const target = ev.target as HTMLInputElement | null;
+    if (!target || !state.presetModal) return;
+
+    const liveKey = target.dataset.pmLive as keyof PresetDraft | undefined;
+    if (liveKey) {
+      (state.presetModal.draft as unknown as Record<string, unknown>)[liveKey] =
+        target.value;
+      if (liveKey === "jpgBackground") {
+        const valEl = dialog.querySelector<HTMLElement>("#pm-val-jpgBackground");
+        if (valEl) valEl.textContent = target.value.toUpperCase();
+      }
+      updatePresetModalLiveSummary();
+      return;
+    }
+
+    const rangeKey = target.dataset.pmRange as keyof PresetDraft | undefined;
+    if (rangeKey) {
+      const num = Number(target.value);
+      (state.presetModal.draft as unknown as Record<string, unknown>)[rangeKey] = num;
+      const valEl = dialog.querySelector<HTMLElement>(`#pm-val-${rangeKey}`);
+      if (valEl) valEl.textContent = `${num}%`;
+      updatePresetModalLiveSummary();
+      return;
+    }
+
+    const numKey = target.dataset.pmNumber as keyof PresetDraft | undefined;
+    if (numKey) {
+      const parsed = Number(target.value);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        (state.presetModal.draft as unknown as Record<string, unknown>)[numKey] =
+          Math.round(parsed);
+        updatePresetModalLiveSummary();
+      }
+      return;
+    }
+
+    const nullableNumKey = target.dataset.pmNullableNumber as
+      | keyof PresetDraft
+      | undefined;
+    if (nullableNumKey) {
+      const parsed = target.value.trim() === "" ? null : Number(target.value);
+      (state.presetModal.draft as unknown as Record<string, unknown>)[
+        nullableNumKey
+      ] = parsed && parsed > 0 ? parsed : null;
+      updatePresetModalLiveSummary();
+    }
+  });
+
+  dialog.addEventListener("change", (ev) => {
+    const target = ev.target as HTMLSelectElement | null;
+    if (!target || !state.presetModal) return;
+
+    const selectKey = target.dataset.pmSelect as keyof PresetDraft | undefined;
+    if (selectKey) {
+      (state.presetModal.draft as unknown as Record<string, unknown>)[selectKey] =
+        target.value;
+      renderPresetModalContent();
+    }
+  });
+}
+
 function renderApp(): void {
   persistPrefsIfChanged();
+  persistCustomPresetsIfChanged();
   const root = document.getElementById("app");
   if (!root) return;
 
@@ -2286,6 +3490,34 @@ function setupEventListeners(): void {
       case "apply-preset": {
         const presetId = actionEl.dataset.presetId;
         if (presetId) void applyPreset(presetId);
+        break;
+      }
+      case "open-preset-modal":
+        openPresetModal("create", false);
+        break;
+      case "save-current-as-preset":
+        openPresetModal("create", true);
+        break;
+      case "edit-preset": {
+        const presetId = actionEl.dataset.presetId;
+        if (presetId) openPresetModal("edit", false, presetId);
+        break;
+      }
+      case "ask-delete-preset": {
+        const presetId = actionEl.dataset.presetId;
+        if (presetId) {
+          state.deletingPresetId = presetId;
+          renderApp();
+        }
+        break;
+      }
+      case "cancel-delete-preset":
+        state.deletingPresetId = null;
+        renderApp();
+        break;
+      case "confirm-delete-preset": {
+        const presetId = actionEl.dataset.presetId;
+        if (presetId) deleteCustomPreset(presetId);
         break;
       }
       case "set-view": {
@@ -2542,6 +3774,11 @@ function setupEventListeners(): void {
   });
 
   window.addEventListener("keydown", (ev) => {
+    if (state.presetModal) {
+      // Native <dialog> handles Esc, focus containment, and form submit
+      return;
+    }
+
     if (state.picker) {
       const formats = getPickerFormats();
       if (ev.key === "Escape") {
@@ -2829,6 +4066,7 @@ function setupInstantTooltip(): void {
 
 window.addEventListener("DOMContentLoaded", () => {
   renderApp();
+  setupPresetModalDialog();
   setupEventListeners();
   setupInstantTooltip();
   void setupTauriNativeHooks();

@@ -46,6 +46,7 @@ export interface PresetDefinition {
   targetFormat: string;
   icon: string;
   optionsPatch: Partial<AdvancedOptions>;
+  isCustom?: boolean;
 }
 
 export interface AdvancedOptions {
