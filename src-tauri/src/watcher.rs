@@ -71,7 +71,26 @@ impl Default for WatchManager {
 }
 
 pub(crate) fn normalize_path_key(path: &Path) -> PathBuf {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = Some(path);
+        while let Some(p) = cur {
+            if let Ok(canon) = fs::canonicalize(p) {
+                let mut out = canon;
+                for part in suffix.into_iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            if let Some(name) = p.file_name() {
+                suffix.push(name.to_os_string());
+            } else {
+                break;
+            }
+            cur = p.parent();
+        }
+        path.to_path_buf()
+    });
     #[cfg(target_os = "windows")]
     {
         let s = resolved.to_string_lossy();
